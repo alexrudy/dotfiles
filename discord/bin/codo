@@ -24,6 +24,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from datetime import datetime
@@ -362,13 +363,20 @@ def schedule(workspace: dict, now: datetime) -> str:
 
 
 def render_status(
-    workspaces: list[dict], tick: int, forwarded: str | None = None
+    workspaces: list[dict],
+    tick: int,
+    forwarded: str | None = None,
+    tunnels: "dict[str, TunnelStatus | None] | None" = None,
 ) -> Table:
+    """The status table. `tunnels` has a workspace's tunnel status once
+    checked, or None while that check is still running."""
     now = datetime.now(timezone.utc)
+    tunnels = tunnels or {}
     table = Table.grid(padding=(0, 2))
     for _ in range(4):
         table.add_column(no_wrap=True)
     for workspace in workspaces:
+        name = workspace["name"]
         kind, label = summarize(workspace)
         if kind == "busy":
             # Advances once per poll, like the start/stop spinners do per line.
@@ -377,11 +385,12 @@ def render_status(
             icon = STATUS_ICONS[kind]
         used = parse_time(workspace["last_used_at"])
         table.add_row(
-            f"{icon} [bold]{workspace['name']}",
+            f"{icon} [bold]{name}",
             Text.assemble(
                 (label, STATUS_STYLES[kind]),
                 ("  outdated" if workspace["outdated"] else "", "yellow"),
-                ("  ⇄ forwarded" if workspace["name"] == forwarded else "", "blue"),
+                ("  ⇄ forwarded" if name == forwarded else "", "blue"),
+                *tunnel_summary(name, tunnels),
             ),
             Text(schedule(workspace, now), style="dim"),
             Text(f"used {duration(now - used)} ago" if used else "", style="dim"),
@@ -389,7 +398,35 @@ def render_status(
     return table
 
 
-def show_status(excludes: list[str]) -> int:
+def tunnel_summary(
+    name: str, tunnels: "dict[str, TunnelStatus | None]"
+) -> list[tuple[str, str]]:
+    """A few words on a workspace's tunnel for `codo status`, if it has one."""
+    if name not in tunnels:
+        return []
+    if (status := tunnels[name]) is None:
+        # Spins on a timer: the check is a single silent command.
+        frame = SPINNER_FRAMES[int(time.monotonic() * 10) % len(SPINNER_FRAMES)]
+        return [(f"  {frame} tunnel", "dim")]
+    if status.error or status.uptime is None:
+        return []
+    exposed = [a for a in status.addresses if a[0] not in ("main", "meta dashboard")]
+    down = [
+        a for a in status.addresses if a[2] is not None and a[2] not in status.listening
+    ]
+    parts = [("  ⇅ tunnel", "magenta")]
+    if exposed:
+        parts.append((f" {', '.join(a[0] for a in exposed)}", "magenta"))
+    if down:
+        parts.append((f" ({len(down)} down)", "yellow"))
+    return parts
+
+
+# How long `codo status` waits for tunnel checks before giving up on them.
+STATUS_TUNNEL_SECONDS = 30
+
+
+def show_status(excludes: list[str], repos: list[str]) -> int:
     def fetch() -> list[dict]:
         workspaces = list_workspaces()
         shown = [w for w in workspaces if not is_excluded(w["name"], excludes)]
@@ -405,22 +442,54 @@ def show_status(excludes: list[str]) -> int:
         console.print("No workspaces.")
         return 0
 
-    # Keep polling only while something is changing state, so a quick check
-    # returns right away. Ctrl-C stops watching and keeps the last snapshot.
-    with Live(
-        render_status(workspaces, tick, forwarded),
-        console=console,
-        transient=True,
-        auto_refresh=False,
-    ) as live:
+    # Tunnel checks take a few seconds (an ssh each), so they run in the
+    # background and fill in as they finish. Daemon threads, so that Ctrl-C
+    # (or giving up on them) doesn't wait for the rest.
+    tunnels: dict[str, TunnelStatus | None] = {}
+    deadline = time.monotonic() + STATUS_TUNNEL_SECONDS
+
+    def check_tunnels() -> None:
+        for workspace in workspaces:
+            if is_active(workspace) and workspace["name"] not in tunnels:
+                tunnels[workspace["name"]] = None
+                threading.Thread(
+                    target=lambda n: tunnels.__setitem__(
+                        n, TunnelStatus.check(n, repos)
+                    ),
+                    args=(workspace["name"],),
+                    daemon=True,
+                ).start()
+
+    def checking() -> bool:
+        return None in tunnels.values() and time.monotonic() < deadline
+
+    def view() -> Table:
+        return render_status(workspaces, tick, forwarded, tunnels)
+
+    # Only in a terminal: elsewhere nothing shows until the end, so the
+    # checks would hold up the whole status.
+    if console.is_terminal:
+        check_tunnels()
+    # Keep polling only while something is changing state, and refreshing
+    # while tunnel checks are out, so a quick look returns right away. Ctrl-C
+    # stops watching and keeps the last snapshot.
+    with Live(view(), console=console, transient=True, auto_refresh=False) as live:
         try:
-            while busy(workspaces):
-                time.sleep(POLL_SECONDS)
-                workspaces, tick = fetch(), tick + 1
-                live.update(render_status(workspaces, tick, forwarded), refresh=True)
+            next_poll = time.monotonic() + POLL_SECONDS
+            while busy(workspaces) or checking():
+                time.sleep(0.1)
+                if busy(workspaces) and time.monotonic() >= next_poll:
+                    workspaces, tick = fetch(), tick + 1
+                    next_poll = time.monotonic() + POLL_SECONDS
+                    deadline = max(deadline, time.monotonic() + STATUS_TUNNEL_SECONDS)
+                    if console.is_terminal:
+                        check_tunnels()  # For workspaces that just came up.
+                live.update(view(), refresh=True)
         except KeyboardInterrupt:
             pass
-    console.print(render_status(workspaces, tick, forwarded))
+    # Drop checks that didn't finish, rather than leave a frozen spinner.
+    tunnels = {name: status for name, status in tunnels.items() if status}
+    console.print(view())
     return 0
 
 
@@ -1202,6 +1271,112 @@ SERVICE_SPEC = re.compile(
 )
 
 
+# Reports on the tunnel without changing anything: whether it's running (and
+# for how many seconds), which TCP ports are listening, then the addresses.
+TUNNEL_STATUS = "; ".join(
+    [
+        f"pid=$({TUNNEL_PGREP} | head -n 1)",
+        'if [ -n "$pid" ]; then echo "codo-tunnel: $(ps -o etimes= -p "$pid" | tr -d " ")"; '
+        'else echo "codo-tunnel: none"; fi',
+        "echo \"codo-listening: $(ss -Hltn | awk '{print $4}' | sed 's/.*://' | sort -un | xargs echo)\"",
+        TUNNEL_URLS,
+    ]
+)
+# What serves the main address (discord-web; see `clyde tunnels run`).
+TUNNEL_MAIN_PORT = 3333
+TUNNEL_SERVICE_PORT = re.compile(r"\(:(?P<port>\d+)\)")
+
+
+@dc.dataclass
+class TunnelStatus:
+    workspace: str
+    uptime: int | None = None  # Seconds, if running.
+    addresses: list[tuple[str, str, int | None]] = dc.field(default_factory=list)
+    listening: set[int] = dc.field(default_factory=set)
+    error: str | None = None
+
+    @classmethod
+    def check(cls, workspace: str, repos: list[str]) -> "TunnelStatus":
+        status = cls(workspace)
+        proc = remote_sh(workspace, repo_script(TUNNEL_STATUS, repos))
+        lines = proc.stdout.splitlines()
+        state = next((l for l in lines if l.startswith("codo-tunnel: ")), None)
+        if proc.returncode or state is None:
+            status.error = failure(proc)
+            return status
+        if (value := state.removeprefix("codo-tunnel: ").strip()).isdigit():
+            status.uptime = int(value)
+        for line in lines:
+            line = ANSI_ESCAPE.sub("", line).rstrip()
+            if line.startswith("codo-listening: "):
+                ports = line.removeprefix("codo-listening: ").split()
+                status.listening = {int(port) for port in ports if port.isdigit()}
+            elif match := TUNNEL_URL_LINE.match(line):
+                name = match["name"].strip()
+                if port := TUNNEL_SERVICE_PORT.search(name):
+                    name, number = name[: port.start()].strip(), int(port["port"])
+                else:
+                    number = TUNNEL_MAIN_PORT if name == "main" else None
+                status.addresses.append((name, match["url"], number))
+        return status
+
+
+def render_tunnels(statuses: list[TunnelStatus]) -> Table:
+    table = Table.grid(padding=(0, 2))
+    # Addresses get all the room they need, so they can be copied whole.
+    longest = max((len(a[1]) for s in statuses for a in s.addresses), default=0)
+    table.add_column(no_wrap=True)
+    table.add_column(no_wrap=True, min_width=longest)
+    table.add_column(no_wrap=True)
+    for status in statuses:
+        name = f"[bold]{escape(status.workspace)}"
+        if status.error:
+            table.add_row(f"[red]✗[/] {name}", Text(status.error, style="red"), "")
+            continue
+        if status.uptime is None:
+            main = next((url for n, url, _ in status.addresses if n == "main"), "")
+            exposed = sum(
+                n not in ("main", "meta dashboard") for n, _, _ in status.addresses
+            )
+            note = f"{exposed} services exposed" if exposed else ""
+            table.add_row(
+                f"[dim]○[/] {name}",
+                Text("no tunnel", style="dim"),
+                Text(note, style="dim"),
+            )
+            continue
+        up = duration(timedelta(seconds=status.uptime))
+        table.add_row(f"[green]●[/] {name}", Text(f"tunnel up {up}", style="green"), "")
+        for label, url, port in status.addresses:
+            label = "meta" if label == "meta dashboard" else label
+            if port is not None and port not in status.listening:
+                note = Text(f":{port} down", style="yellow")
+            else:
+                note = Text(f":{port}" if port else "", style="dim")
+            table.add_row(
+                f"    {escape(label)}", f"[link={url}]{escape(url)}[/link]", note
+            )
+    return table
+
+
+def tunnel_status(workspace: str | None, repos: list[str], excludes: list[str]) -> int:
+    """Show the tunnel on one workspace, or on every running, non-excluded one."""
+    if workspace:
+        targets = [workspace]
+    else:
+        targets = sorted(w["name"] for w in pick_active(excludes))
+    if not targets:
+        console.print("No running workspaces.")
+        return 1
+    waiting = Waiting()
+    waiting.phase = f"Checking tunnels on {', '.join(targets)}"
+    with Live(waiting, console=console, transient=True, refresh_per_second=12.5):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            statuses = list(pool.map(lambda w: TunnelStatus.check(w, repos), targets))
+    console.print(render_tunnels(statuses))
+    return 1 if any(status.error for status in statuses) else 0
+
+
 def tunnel(
     workspace: str, services: list[str], stop: bool, start: bool, repos: list[str]
 ) -> int:
@@ -1320,7 +1495,12 @@ def main() -> int:
         help="start the Cloudflare dev tunnel (*.devtun.to) on a workspace, "
         "with services started and exposed",
     )
-    sub.add_argument("workspace")
+    sub.add_argument(
+        "workspace",
+        nargs="?",
+        help="without one, show the tunnel status of every running, "
+        "non-excluded workspace",
+    )
     sub.add_argument(
         "services",
         nargs="*",
@@ -1335,6 +1515,7 @@ def main() -> int:
         help="expose services without running `clyde start` for them",
     )
     sub.add_argument("--stop", action="store_true", help="stop the tunnel")
+    sub.add_argument("--status", action="store_true", help="show the tunnel's status")
     commands.add_parser(
         "mfa",
         help="print an MFA code for logging in on local dev "
@@ -1376,11 +1557,17 @@ def main() -> int:
     if args.command == "fetch":
         return run_in_repo([FETCH], repos, excludes)
     if args.command in ("tunnel", "tun"):
+        if args.status or not args.workspace:
+            if args.services or args.stop:
+                parser.error(
+                    "tunnel: services and --stop need a workspace, without --status"
+                )
+            return tunnel_status(args.workspace, repos, excludes)
         return tunnel(args.workspace, args.services, args.stop, args.start, repos)
     if args.command == "freshen":
         return run_in_repo(FRESHEN, repos, excludes)
     if args.command == "status":
-        return show_status(excludes)
+        return show_status(excludes, repos)
     # -w values, each a list of names, flattened in order without repeats.
     selected = None
     if getattr(args, "workspaces", None):
