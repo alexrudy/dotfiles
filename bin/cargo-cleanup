@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+
+import argparse
+import concurrent.futures
+import functools
+import json
+import logging
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+BYTES_PER_GB = 1024 * 1024 * 1024
+
+logger = logging.getLogger("cargo-cleanup")
+
+
+def main():
+
+    parser = argparse.ArgumentParser(description="Cleanup Cargo target directories")
+    parser.add_argument(
+        "-C", "--cwd", type=Path, help="Change working directory", default=Path.cwd()
+    )
+    parser.add_argument(
+        "-s", "--min-size", type=int, help="Minimum size in GB", default=1
+    )
+    parser.add_argument(
+        "-n", "--dry-run", action="store_true", help="Don't actually clean, just list"
+    )
+
+    if len(sys.argv) > 1 and sys.argv[1] == "cleanup":
+        opts = parser.parse_args(sys.argv[2:])
+    else:
+        opts = parser.parse_args()
+
+    if opts.dry_run:
+        logging.basicConfig(level=logging.DEBUG)
+    else:
+        logging.basicConfig(level=logging.WARNING)
+
+    traverse(opts.cwd, opts.min_size, opts.dry_run)
+
+
+def traverse(root: Path, min_size: int, dry_run: bool):
+
+    to_clean = set()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=64) as executor:
+        for path_future in concurrent.futures.as_completed(
+            find_workspaces(root, min_size, executor)
+        ):
+            path = path_future.result()
+            if path is None:
+                continue
+            to_clean.add(path)
+
+        if not to_clean:
+            print("No workspaces to clean")
+            return
+        total = len(to_clean)
+        print("")
+        for i, _ in enumerate(
+            executor.map(functools.partial(cleanup, dry_run=dry_run), to_clean)
+        ):
+            progress = i / total * 100
+            if logger.getEffectiveLevel() > logging.INFO:
+                bar = ("-" * int(progress)) + (" " * (100 - int(progress)))
+                print(
+                    f"\r[{bar}] {i}/{total}" + " " * len(f"{total}/{total}"), flush=True
+                )
+        print("")
+
+
+def cleanup(path: Path, dry_run: bool):
+    if dry_run:
+        logger.info(f"Would clean {path}")
+    else:
+        logger.info(f"Running cargo clean in {path}")
+        subprocess.run(["cargo", "clean"], cwd=path, capture_output=True)
+
+
+def get_target_directory(path: Path) -> Path:
+
+    result = subprocess.run(
+        [
+            "cargo",
+            "metadata",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            str(path / "Cargo.toml"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    if result.returncode != 0:
+        logger.debug(f"Failed to get target directory for {path}")
+        return path / "target"
+
+    data = json.loads(result.stdout)
+    target_dir = Path(data["target_directory"])
+
+    return target_dir
+
+
+def find_workspaces(
+    root: Path, min_size: int, executor: concurrent.futures.Executor
+) -> Iterator[concurrent.futures.Future[Path | None]]:
+    seen = set()
+    for path in root.rglob("Cargo.toml"):
+        yield executor.submit(check_workspace, seen, min_size, path)
+
+
+def check_workspace(seen: set[Path], min_size: int, path: Path) -> Path | None:
+    target_dir = get_target_directory(path.parent)
+    if target_dir in seen:
+        return None
+    if any(target_dir.is_relative_to(sd) for sd in list(seen)):
+        return None
+    seen.add(target_dir)
+
+    logger.debug(f"Target directory: {target_dir}")
+    if target_dir.exists():
+        size = workspace_target_size(target_dir)
+        logger.debug(f"Size: {size / BYTES_PER_GB:.2f} GB for {target_dir}")
+        if size > (min_size * BYTES_PER_GB):
+            return target_dir
+    return None
+
+
+def workspace_target_size(path: Path) -> int:
+    result = subprocess.run(["du", "-s", str(path)], capture_output=True, text=True)
+    return int(result.stdout.split()[0].strip()) * 512
+
+
+if __name__ == "__main__":
+    main()
