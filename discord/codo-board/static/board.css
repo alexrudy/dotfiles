@@ -1,0 +1,252 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fafaf9;
+  --card: #ffffff;
+  --fg: #1f2328;
+  --muted: #6b7280;
+  --line: #e5e7eb;
+  --hover: #f3f4f6;
+  --accent: #4752c4;
+  --green: #1a7f37;
+  --red: #cf222e;
+  --purple: #8250df;
+  --yellow: #9a6700;
+  --gray: #6e7781;
+  --claude: #c15f3c;
+  --codex: #0f766e;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111214;
+    --card: #191a1d;
+    --fg: #e6e6e6;
+    --muted: #9ca3af;
+    --line: #2a2d31;
+    --hover: #202226;
+    --accent: #8b95ff;
+    --green: #3fb950;
+    --red: #f85149;
+    --purple: #a371f7;
+    --yellow: #d29922;
+    --gray: #8b949e;
+    --claude: #e08a64;
+    --codex: #2dd4bf;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+}
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.right { text-align: right; }
+.nowrap { white-space: nowrap; }
+
+.top {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 24px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+.crumbs a { color: inherit; }
+.crumbs .sep { margin: 0 8px; color: var(--muted); }
+.refresh { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+
+button, .button {
+  display: inline-block;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+button:hover, .button:hover { background: var(--hover); text-decoration: none; }
+button:disabled { opacity: 0.5; cursor: default; }
+
+main { max-width: 1440px; margin: 0 auto; padding: 8px 24px 64px; }
+h1 { font-size: 22px; margin: 16px 0 6px; }
+h2 { font-size: 16px; margin: 28px 0 10px; display: flex; align-items: center; gap: 8px; }
+section > p { margin: 6px 0; }
+
+.note {
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--gray);
+  border-radius: 6px;
+  background: var(--card);
+}
+.note.bad { border-left-color: var(--red); }
+
+/* Workspace status dots. */
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--gray); margin-right: 6px; }
+.dot.ok { background: var(--green); }
+.dot.busy { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+.dot.warning { background: var(--yellow); }
+.dot.failed { background: var(--red); }
+.dot.stopped { background: transparent; border: 1.5px solid var(--gray); }
+@keyframes pulse { 50% { opacity: 0.35; } }
+
+.spinner {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  border: 2px solid var(--muted);
+  border-right-color: transparent;
+  border-radius: 50%;
+  vertical-align: -1px;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* The worktree table on the index. */
+table.worktrees {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.worktrees th {
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.worktrees td { padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.worktrees tr:last-child td { border-bottom: none; }
+.worktrees tbody tr:hover { background: var(--hover); }
+.worktrees tr.done { opacity: 0.5; }
+.worktrees .name { font-weight: 600; }
+.worktrees td.agents { max-width: 320px; }
+.worktrees a.plain { color: inherit; }
+.thread-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+code.branch { white-space: nowrap; padding: 1px 6px; border-radius: 4px; background: var(--hover); border: 1px solid var(--line); }
+code.branch.detached { color: var(--muted); }
+
+.facts { font-size: 12px; color: var(--muted); }
+.fact + .fact::before { content: " · "; color: var(--muted); }
+.fact.warn { color: var(--yellow); }
+.fact.bad { color: var(--red); }
+
+/* Chips for PR state, tags for worktrees and threads. */
+.chip, .tag {
+  display: inline-block;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  border: 1px solid currentColor;
+  vertical-align: 1px;
+}
+.tag { color: var(--muted); font-weight: 500; }
+.tag.zed { color: var(--accent); }
+.tag.op { color: var(--yellow); font-weight: 600; }
+.chip.open { color: var(--green); }
+.chip.draft { color: var(--gray); }
+.chip.merged { color: var(--purple); }
+.chip.closed { color: var(--red); }
+.chip.approved { color: var(--green); }
+.chip.changes { color: var(--red); }
+.chip.queued { color: var(--yellow); }
+.pull a { font-weight: 600; }
+
+.checks { font-weight: 700; }
+.checks.success { color: var(--green); }
+.checks.failure, .checks.error { color: var(--red); }
+.checks.pending, .checks.expected { color: var(--yellow); }
+
+.agent {
+  display: inline-block;
+  min-width: 52px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  color: #fff;
+  background: var(--gray);
+}
+.agent.claude { background: var(--claude); }
+.agent.codex { background: var(--codex); }
+.active .title { font-weight: 600; }
+
+/* The worktree page. */
+.hero .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.card { margin-top: 20px; padding: 4px 16px 10px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+.card h2 { margin-top: 10px; }
+.add { color: var(--green); }
+.del { color: var(--red); }
+
+ul.threads, ul.changes, ul.commits {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+ul.threads li, ul.changes li, ul.commits li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line);
+}
+ul.threads li:last-child, ul.changes li:last-child, ul.commits li:last-child { border-bottom: none; }
+.threads .title, .commits li > span:not(.when) { flex: 1; }
+.threads .elsewhere { font-size: 12px; color: var(--muted); }
+.when { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
+ul.threads.archived, ul.threads.older { opacity: 0.7; margin-top: 8px; }
+details summary { cursor: pointer; margin-top: 10px; font-size: 13px; }
+
+ul.changes li { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; padding: 3px 12px; }
+.changes .xy { width: 2.5ch; white-space: pre; color: var(--yellow); font-weight: 700; }
+
+/* The workspace summary above the index table. */
+.workspaces { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 18px 0 14px; }
+.workspace-chip { display: inline-flex; align-items: baseline; gap: 6px; }
+
+/* Tabs in the header. */
+.top .left { display: flex; align-items: center; gap: 28px; }
+.tabs { display: flex; gap: 4px; font-size: 13px; }
+.tabs a { padding: 3px 10px; border-radius: 6px; color: var(--muted); }
+.tabs a:hover { background: var(--hover); text-decoration: none; }
+.tabs a.current { color: var(--fg); background: var(--hover); font-weight: 600; }
+
+/* The pull request list. */
+.pulls td:first-child { max-width: 420px; }
+.pull-title { font-weight: 600; }
+.pulls .facts { margin-left: 15px; }
+
+/* The merge queue. */
+.chip.queue { white-space: nowrap; }
+.chip.queue a.checks { margin-left: 1px; text-decoration: none; }
+.queue-detail h3 { font-size: 13px; margin: 12px 0 4px; }
+ul.queue-checks { list-style: none; margin: 4px 0; padding: 0; }
+ul.queue-checks li { padding: 2px 0; }

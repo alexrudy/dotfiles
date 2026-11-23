@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m with context %}
+{% block title %}{{ ws.name }} · codo board{% endblock %}
+{% block crumbs %}
+<a href="{{ url_for('index') }}"><strong>codo board</strong></a>
+<span class="sep">/</span><span class="dot {{ ws.kind }}" title="{{ ws.label }}"></span>{{ ws.name }}
+{% endblock %}
+{% block main %}
+<section class="hero">
+  <h1>{{ ws.name }} <span class="muted small">{{ ws.label }}{% if ws.entry.outdated %} · outdated template{% endif %}</span></h1>
+  <p class="muted">
+    {{ ws.entry.template_name }} template ·
+    {% if ws.collected_at %}worktrees read {{ ws.collected_at|ago }}{% else %}worktrees not read yet{% endif %}
+    {% if ws.entry.last_used_at %}· used {{ ws.entry.last_used_at|ago }}{% endif %}
+  </p>
+  <p class="actions">
+    {% if coder_url %}<a class="button" href="{{ coder_url }}/@{{ ws.entry.owner_name }}/{{ ws.name }}">Open in Coder</a>{% endif %}
+    {% if ws.repo_path %}<a class="button" href="{{ zed_url(ws.host, ws.repo_path) }}">Open repo in Zed</a>{% endif %}
+  </p>
+</section>
+{{ m.stale_note(ws) }}
+{% if rows %}
+{{ m.worktree_table(rows, show_workspace=False) }}
+{% elif not ws.error %}
+<p class="muted">{% if ws.kind == "ok" %}No worktrees seen yet.{% else %}{{ ws.name }} hasn't been seen running yet.{% endif %}</p>
+{% endif %}
+{% endblock %}

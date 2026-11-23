@@ -1,0 +1,157 @@
+{# Buildkite builds for the merge queue's checks: passed, failed, running, pending. #}
+{% set queue_icons = {
+  "passed": ("success", "✓"), "failed": ("failure", "✗"), "failing": ("pending", "◐"),
+  "running": ("pending", "●"), "blocked": ("expected", "■"), "canceled": ("failure", "⊘"),
+  "skipped": ("expected", "–"), "pending": ("expected", "○"),
+} %}
+
+{# "running, 1 job failed": a check's state, with Buildkite's job counts. #}
+{% macro check_state(c) -%}
+{{ "running" if c.state == "failing" else c.state }}
+{%- if c.failed_jobs and c.state in ("failing", "running") %}, {{ c.failed_jobs }} job{{ "s" if c.failed_jobs != 1 }} failed{% endif %}
+{%- if c.running_jobs and c.state in ("failing", "running") %}, {{ c.running_jobs }} still running{% endif %}
+{%- endmacro %}
+
+{% macro queue_checks(queue) -%}
+{% for c in queue.checks %}
+{%- set css, icon = queue_icons.get(c.state, ("expected", "○")) -%}
+<a class="checks {{ css }}" href="{{ c.url }}" title="{{ c.name }}: {{ check_state(c) }}">{{ icon }}</a>
+{%- endfor %}
+{%- endmacro %}
+
+{# The merge queue bot's status for an open PR. #}
+{% macro queue_chip(queue) -%}
+{% if queue and queue.state == "queued" %}
+{% set failing = queue.checks|selectattr("state", "equalto", "failed")|list %}
+<span class="chip queue {{ 'changes' if failing else 'queued' }}" title="Queued {{ queue.since|when }}{% if failing %}; {{ failing|map(attribute='name')|join(', ') }} failed; the queue removes a PR 90 minutes after its tests fail{% endif %}">in queue {{ queue_checks(queue) }}</span>
+{%- elif queue and queue.state == "left" and queue.label != "merged" %}
+{% if queue.url %}<a class="chip changes" href="{{ queue.url }}" title="Left the merge queue {{ queue.at|ago }}: {{ queue.text }}">{{ queue.label }}</a>{% else %}<span class="chip changes" title="Left the merge queue {{ queue.at|ago }}: {{ queue.text }}">{{ queue.label }}</span>{% endif %}
+{%- endif %}
+{%- endmacro %}
+
+{% macro checks(state) -%}
+{% if state -%}
+<span class="checks {{ state|lower }}" title="Checks: {{ state|lower }}">
+  {{- {"SUCCESS": "✓", "FAILURE": "✗", "ERROR": "✗"}.get(state, "●") -}}
+</span>
+{%- endif %}
+{%- endmacro %}
+
+{% macro pull_state(pull) -%}
+{% set open = pull.state == "OPEN" %}
+{% set state = "draft" if open and pull.isDraft else pull.state|lower %}
+<span class="chip {{ state }}">{{ state }}</span>
+
+{%- if open and pull.reviewDecision == "APPROVED" %}
+<span class="chip approved">approved</span>
+{%- elif open and pull.reviewDecision == "CHANGES_REQUESTED" %}
+<span class="chip changes">changes requested</span>
+{%- endif %}
+{%- endmacro %}
+
+{% macro pull_chip(pull) -%}
+<span class="pull">
+  <a href="{{ pull.url }}" title="{{ pull.title }}">#{{ pull.number }}</a>
+  {{ pull_state(pull) }} {{ checks(pull.checks) }}
+  {%- if pull.state == "OPEN" %} {{ queue_chip(pull.queue) }}{% endif %}
+</span>
+{%- endmacro %}
+
+{% macro facts(wt) -%}
+{% for text, style in wt.facts %}<span class="fact {{ style }}">{{ text }}</span>{% endfor %}
+{%- endmacro %}
+
+{% macro branch(wt) -%}
+{% if wt.branch -%}
+<code class="branch">{{ wt.branch }}</code>
+{%- elif wt.info.detached -%}
+<code class="branch detached">detached at {{ (wt.info.head or "")[:10] }}</code>
+{%- endif %}
+{%- endmacro %}
+
+{% macro agent(t) -%}
+<span class="agent {{ t.agent_class }}">{{ t.agent_name }}</span>
+{%- endmacro %}
+
+{% macro thread(t, wt) -%}
+<li class="thread{% if t.active %} active{% endif %}">
+  {{ agent(t) }}
+  <span class="title">{{ t.title }}</span>
+  {% if t.active %}<span class="tag zed" title="Showing in an open Zed window">in Zed</span>{% endif %}
+  {% if t.branch and t.branch != wt.branch %}
+  <span class="elsewhere" title="The branch its last turn ran on">
+    on <code class="branch">{{ t.branch }}</code>
+    {% if t.pull %}{{ pull_chip(t.pull) }}{% endif %}
+  </span>
+  {% endif %}
+  <span class="when" title="{% if t.created %}Started {{ t.created|when }}; {% endif %}last active {{ t.activity|when }}">{{ t.activity|ago }}</span>
+</li>
+{%- endmacro %}
+
+{% macro stale_note(ws) -%}
+{% if ws.error %}
+<p class="note bad">
+  Couldn't read worktrees on {{ ws.name }}: {{ ws.error }}.
+  {% if ws.collected_at %}Showing what was there {{ ws.collected_at|ago }}.{% endif %}
+</p>
+{% elif ws.kind != "ok" and ws.collected_at %}
+<p class="note">{{ ws.name }} is {{ ws.label }}, so these are its worktrees as of {{ ws.collected_at|ago }}.</p>
+{% endif %}
+{%- endmacro %}
+
+{% macro workspace_chip(ws) -%}
+<span class="workspace-chip" title="{{ ws.host }}">
+  <span class="dot {{ ws.kind }}" title="{{ ws.label }}"></span><a href="{{ url_for('workspace', workspace=ws.name) }}">{{ ws.name }}</a>
+  <span class="muted small">{{ ws.label }}</span>
+  {% if coder_url %}<a class="small" href="{{ coder_url }}/@{{ ws.entry.owner_name }}/{{ ws.name }}">coder ↗</a>{% endif %}
+</span>
+{%- endmacro %}
+
+{# rows: (workspace, worktree) pairs, already sorted. #}
+{% macro worktree_table(rows, show_workspace=True) -%}
+<table class="worktrees">
+  <thead>
+    <tr>
+      <th>Worktree</th>{% if show_workspace %}<th>Workspace</th>{% endif %}<th>Branch</th>
+      <th>Pull request</th><th class="agents">Agents</th><th class="right">Active</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for ws, wt in rows %}
+    {% set live = wt.recent_threads or wt.live_threads %}
+    <tr{% if wt.done %} class="done"{% endif %}>
+      <td class="nowrap">
+        <a class="name" href="{{ url_for('worktree', workspace=ws.name, slug=wt.slug) }}">{{ wt.name }}</a>
+        {% if wt.info.is_main %}<span class="tag">main</span>{% endif %}
+        {% if wt.open_in_zed %}<span class="tag zed" title="Open in a Zed window">Zed</span>{% endif %}
+        {{ operation_tag(wt) }}
+      </td>
+      {% if show_workspace %}
+      <td class="nowrap"><span class="dot {{ ws.kind }}" title="{{ ws.label }}"></span><a class="plain" href="{{ url_for('workspace', workspace=ws.name) }}">{{ ws.name }}</a></td>
+      {% endif %}
+      <td>
+        {{ branch(wt) }}
+        <div class="facts">{{ facts(wt) }}</div>
+      </td>
+      <td class="nowrap">{% if wt.pull %}{{ pull_chip(wt.pull) }}{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td class="agents">
+        {% if live %}
+        {% set t = live[0] %}
+        <div class="thread-line{% if t.active %} active{% endif %}">
+          {{ agent(t) }} <span class="title">{{ t.title }}</span>
+          {% if live|length > 1 %}<span class="muted small">+{{ live|length - 1 }} more</span>{% endif %}
+        </div>
+        {% else %}<span class="muted">—</span>{% endif %}
+      </td>
+      <td class="right muted nowrap" title="{{ wt.activity|when }}">{{ wt.activity|ago }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{%- endmacro %}
+
+{% macro operation_tag(wt) -%}
+{% if wt.operation %}
+<span class="tag op" title="{% if wt.info.busy %}Another git process was rewriting the index when this was read, so change counts are left out.{% else %}Part way through: finish or abort it to get back to the branch.{% endif %}">{{ wt.operation }}</span>
+{%- endif %}
+{%- endmacro %}

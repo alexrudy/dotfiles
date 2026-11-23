@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m with context %}
+{% block main %}
+<p class="workspaces">
+  {% for ws in workspaces %}{{ m.workspace_chip(ws) }}{% else %}
+  <span class="muted">No workspaces{% if refreshing %} yet{% endif %}.</span>
+  {% endfor %}
+</p>
+{% for ws in workspaces %}{{ m.stale_note(ws) }}{% endfor %}
+{% if rows %}
+{{ m.worktree_table(rows) }}
+{% elif workspaces %}
+<p class="muted">No worktrees seen yet.</p>
+{% endif %}
+{% endblock %}

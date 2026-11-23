@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m with context %}
+{% block title %}Pull requests · codo board{% endblock %}
+
+{% macro pull_table(rows) -%}
+<table class="worktrees pulls">
+  <thead>
+    <tr><th>Pull request</th><th>Branch</th><th>Checked out in</th><th class="agents">Agents</th><th class="right">Active</th></tr>
+  </thead>
+  <tbody>
+    {% for r in rows %}
+    {% set p = r.pull %}
+    <tr{% if not r.open %} class="done"{% endif %}>
+      <td>
+        <div class="pull-title"><a class="name" href="{{ p.url }}">{{ p.title }}</a></div>
+        <div class="small">
+          <span class="muted">#{{ p.number }}</span>
+          {{ m.pull_state(p) }} {{ m.checks(p.checks) }}
+          {%- if p.state == "OPEN" %} {{ m.queue_chip(p.queue) }}{% endif %}
+          <span class="muted">· <span class="add">+{{ p.additions }}</span> <span class="del">−{{ p.deletions }}</span>
+          {% if p.author %}· {{ p.author }}{% endif %}</span>
+        </div>
+      </td>
+      <td><code class="branch">{{ r.branch }}</code></td>
+      <td>
+        {% for ws, wt in r.worktrees %}
+        <div class="nowrap">
+          <span class="dot {{ ws.kind }}" title="{{ ws.label }}"></span><a class="plain" href="{{ url_for('workspace', workspace=ws.name) }}">{{ ws.name }}</a>
+          / <a href="{{ url_for('worktree', workspace=ws.name, slug=wt.slug) }}">{{ wt.name }}</a>
+          {% if wt.open_in_zed %}<span class="tag zed" title="Open in a Zed window">Zed</span>{% endif %}
+          {{ m.operation_tag(wt) }}
+          {% if wt.facts %}<div class="facts">{{ m.facts(wt) }}</div>{% endif %}
+        </div>
+        {% else %}
+        <span class="muted" title="No worktree has this branch checked out now; an agent thread last worked on it.">not checked out</span>
+        {% endfor %}
+      </td>
+      <td class="agents">
+        {% if r.threads %}
+        {% set ws, wt, t = r.threads[0] %}
+        <div class="thread-line{% if t.active %} active{% endif %}">
+          {{ m.agent(t) }} <a class="plain title" href="{{ url_for('worktree', workspace=ws.name, slug=wt.slug) }}" title="In {{ ws.name }} / {{ wt.name }}">{{ t.title }}</a>
+          {% if r.threads|length > 1 %}<span class="muted small">+{{ r.threads|length - 1 }} more</span>{% endif %}
+        </div>
+        {% else %}<span class="muted">—</span>{% endif %}
+      </td>
+      <td class="right muted nowrap" title="PR updated {{ p.updatedAt|when }}">{{ r.activity|ago }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{%- endmacro %}
+
+{% block main %}
+<h2>Open <span class="muted small">{{ open_rows|length }}</span></h2>
+{% if open_rows %}{{ pull_table(open_rows) }}{% else %}<p class="muted">No open pull requests on any worktree.</p>{% endif %}
+{% if closed_rows %}
+<h2>Merged and closed <span class="muted small">{{ closed_rows|length }}</span></h2>
+{{ pull_table(closed_rows) }}
+{% endif %}
+{% endblock %}

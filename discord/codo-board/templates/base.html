@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {# board.js updates the page in place; without it, reload until the
+     background refresh is done. #}
+  {% if refreshing %}<noscript><meta http-equiv="refresh" content="3"></noscript>{% endif %}
+  <title>{% block title %}codo board{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='board.css') }}">
+  <script src="{{ url_for('static', filename='board.js') }}" defer></script>
+</head>
+<body data-refreshed-at="{{ refreshed_at or '' }}" data-refreshing="{{ 'true' if refreshing else '' }}">
+  <header class="top">
+    <div class="left">
+      <nav class="crumbs">{% block crumbs %}<a href="{{ url_for('index') }}"><strong>codo board</strong></a>{% endblock %}</nav>
+      <nav class="tabs">
+        <a href="{{ url_for('index') }}"{% if request.endpoint in ("index", "workspace", "worktree") %} class="current"{% endif %}>Worktrees</a>
+        <a href="{{ url_for('pulls') }}"{% if request.endpoint == "pulls" %} class="current"{% endif %}>Pull requests</a>
+      </nav>
+    </div>
+    <form class="refresh" method="post" action="{{ url_for('refresh_now') }}">
+      <input type="hidden" name="next" value="{{ request.path }}">
+      <span class="refresh-status">
+        {% if refreshing %}
+        <span class="muted"><span class="spinner"></span>refreshing…</span>
+        {% elif refreshed_at %}
+        <span class="muted" title="{{ refreshed_at|when }}">updated <span class="ago">{{ refreshed_at|ago }}</span></span>
+        {% endif %}
+      </span>
+      <button type="submit" {% if refreshing %}disabled{% endif %}>Refresh</button>
+    </form>
+  </header>
+  <main>
+    {% for message in errors %}<p class="note bad">{{ message }}</p>{% endfor %}
+    {% block main %}{% endblock %}
+  </main>
+</body>
+</html>

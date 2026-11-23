@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m with context %}
+{% block title %}{{ wt.name }} · {{ ws.name }}{% endblock %}
+{% block crumbs %}
+<a href="{{ url_for('index') }}"><strong>codo board</strong></a>
+<span class="sep">/</span><span class="dot {{ ws.kind }}" title="{{ ws.label }}"></span><a href="{{ url_for('workspace', workspace=ws.name) }}">{{ ws.name }}</a>
+<span class="sep">/</span>{{ wt.name }}
+{% endblock %}
+{% block main %}
+{{ m.stale_note(ws) }}
+
+<section class="hero">
+  <h1>
+    {{ wt.name }}
+    {% if wt.info.is_main %}<span class="tag">main worktree</span>{% endif %}
+    {% if wt.open_in_zed %}<span class="tag zed">open in Zed</span>{% endif %}
+    {{ m.operation_tag(wt) }}
+  </h1>
+  <p>{{ m.branch(wt) }} <span class="facts">{{ m.facts(wt) }}</span></p>
+  <p class="mono muted">{{ ws.host }}:{{ wt.path }}</p>
+  <p class="actions">
+    <a class="button" href="{{ zed_url(ws.host, wt.path) }}">Open in Zed</a>
+    {% if wt.repo and wt.branch and wt.branch not in trunks %}
+    <a class="button" href="{{ github(wt.repo, 'tree', wt.branch) }}">Branch on GitHub</a>
+    {% if not wt.pull %}
+    <a class="button" href="{{ github(wt.repo, 'compare', 'main...' ~ wt.branch) }}?expand=1">Open a pull request</a>
+    {% endif %}
+    {% endif %}
+  </p>
+</section>
+
+{% if wt.pull %}
+{% set p = wt.pull %}
+<section class="card">
+  <h2><a href="{{ p.url }}">{{ p.title }}</a> <span class="muted">#{{ p.number }}</span></h2>
+  <p>
+    {{ m.pull_state(p) }} {{ m.checks(p.checks) }}
+    {%- if p.state == "OPEN" %} {{ m.queue_chip(p.queue) }}{% endif %}
+    <span class="muted">
+      by {{ p.author }} into <code>{{ p.baseRefName }}</code> ·
+      <span class="add">+{{ p.additions }}</span> <span class="del">−{{ p.deletions }}</span>
+      in {{ p.changedFiles }} files ·
+      {% if p.mergedAt %}merged {{ p.mergedAt|ago }}{% else %}updated {{ p.updatedAt|ago }}{% endif %}
+    </span>
+  </p>
+  {% if p.state == "OPEN" and p.queue %}
+  {% set q = p.queue %}
+  <div class="queue-detail">
+    <h3>Merge queue</h3>
+    {% if q.state == "queued" %}
+    <p class="muted small">Queued {{ q.since|ago }}.</p>
+    {% elif q.label != "merged" %}
+    <p class="small">{{ m.queue_chip(q) }} <span class="muted">{{ q.text }} ({{ q.at|ago }}){% if q.url %} · <a href="{{ q.url }}">failed build</a>{% endif %}</span></p>
+    {% endif %}
+    {% if q.checks %}
+    <ul class="queue-checks">
+      {% for c in q.checks %}
+      {% set css, icon = m.queue_icons.get(c.state, ("expected", "○")) %}
+      <li><span class="checks {{ css }}">{{ icon }}</span> <a href="{{ c.url }}">{{ c.name }}</a> <span class="muted small">{{ m.check_state(c) }}{% if q.state != "queued" %} (last attempt){% endif %}</span></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% if p.state == "OPEN" and p.headRefOid and wt.info.head and p.headRefOid != wt.info.head %}
+  <p class="note small">The PR is at {{ p.headRefOid[:10] }}, but this worktree is at {{ wt.info.head[:10] }}.</p>
+  {% endif %}
+</section>
+{% endif %}
+
+<section>
+  <h2>Agent threads</h2>
+  {% if wt.recent_threads %}
+  <ul class="threads">{% for t in wt.recent_threads %}{{ m.thread(t, wt) }}{% endfor %}</ul>
+  {% elif not wt.older_threads %}
+  <p class="muted">No Zed agent threads in this worktree.</p>
+  {% else %}
+  <p class="muted">No threads active in the last two weeks.</p>
+  {% endif %}
+  {% if wt.older_threads %}
+  <details>
+    <summary class="muted">{{ wt.older_threads|length }} older</summary>
+    <ul class="threads older">{% for t in wt.older_threads %}{{ m.thread(t, wt) }}{% endfor %}</ul>
+  </details>
+  {% endif %}
+  {% if wt.archived_threads %}
+  <details>
+    <summary class="muted">{{ wt.archived_threads|length }} archived</summary>
+    <ul class="threads archived">{% for t in wt.archived_threads %}{{ m.thread(t, wt) }}{% endfor %}</ul>
+  </details>
+  {% endif %}
+</section>
+
+<section>
+  <h2>Uncommitted changes</h2>
+  {% set changes = wt.info.changes or [] %}
+  {% if wt.info.busy %}
+  <p class="muted">Not counted: another git process was rewriting the index when this was read. Refresh once it's done.</p>
+  {% elif changes %}
+  <ul class="changes">
+    {% for xy, path in changes %}<li><span class="xy">{{ xy }}</span>{{ path }}</li>{% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">None.</p>
+  {% endif %}
+</section>
+
+<section>
+  <h2>Commits not on main</h2>
+  {% set commits = wt.info.commits or [] %}
+  {% if commits %}
+  <ul class="commits">
+    {% for c in commits %}
+    <li>
+      {% if wt.repo %}<a class="mono" href="{{ github(wt.repo, 'commit', c.sha) }}">{{ c.sha[:10] }}</a>{% else %}<span class="mono">{{ c.sha[:10] }}</span>{% endif %}
+      <span>{{ c.subject }}</span>
+      <span class="when" title="{{ c.time|when }}">{{ c.time|ago }}</span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% if (wt.info.main_ahead or 0) > commits|length %}
+  <p class="muted small">…and {{ wt.info.main_ahead - commits|length }} more.</p>
+  {% endif %}
+  {% else %}
+  <p class="muted">
+    None.
+    {% if wt.info.commit %}HEAD is <span class="mono">{{ wt.info.commit.sha[:10] }}</span> {{ wt.info.commit.subject }}, {{ wt.info.commit.time|ago }}.{% endif %}
+  </p>
+  {% endif %}
+</section>
+{% endblock %}

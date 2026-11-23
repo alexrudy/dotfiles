@@ -693,6 +693,10 @@ FETCH: RepoStep = RepoStep(
 )
 FRESHEN = [
     FETCH,
+    # --confirm applies without asking. dootstrap skips this if it has already
+    # applied at this commit or a newer one, so it's quick when there's nothing
+    # new since the last freshen.
+    repo_command("bootstrapping", ["clyde", "bootstrap", "apply", "--confirm"]),
     repo_command(
         "starting services", ["clyde", "start", "-i", "discord_pytest_daemon", "admin"]
     ),
@@ -1523,8 +1527,8 @@ def main() -> int:
     )
     commands.add_parser(
         "freshen",
-        help="fetch, then start and stop the pytest daemon and admin services, "
-        "on each workspace",
+        help="fetch, `clyde bootstrap apply`, then start and stop the pytest "
+        "daemon and admin services, on each workspace",
     )
 
     argv = sys.argv[1:]
