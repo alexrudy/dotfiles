@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Sign the gh CLI in on ssh hosts with this machine's gh token.
+#
+#   ssh-gh-login [--hostname github.com] host [host...]
+#
+# The token goes over ssh's stdin (no pty, so nothing echoes it, and no
+# SendEnv, which most sshds don't accept) into `gh auth login --with-token`
+# on the host, which stores it as that host's gh stores credentials. GH_TOKEN
+# or GITHUB_TOKEN set on the host would make gh refuse, and later override the
+# login, so they're cleared for it and reported.
+set -euo pipefail
+
+gh_host=github.com
+hosts=()
+while (($#)); do
+	case $1 in
+	--hostname) gh_host=${2:?--hostname needs a value}; shift 2 ;;
+	--hostname=*) gh_host=${1#*=}; shift ;;
+	-h | --help) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 0 ;;
+	-*) echo "ssh-gh-login: unknown option $1" >&2; exit 2 ;;
+	*) hosts+=("$1"); shift ;;
+	esac
+done
+if ((${#hosts[@]} == 0)); then
+	echo "usage: ssh-gh-login [--hostname github.com] host [host...]" >&2
+	exit 2
+fi
+# It goes into the remote script unquoted.
+if [[ ! $gh_host =~ ^[A-Za-z0-9.-]+$ ]]; then
+	echo "ssh-gh-login: bad hostname $gh_host" >&2
+	exit 2
+fi
+
+if ! token=$(gh auth token --hostname "$gh_host" 2>/dev/null) || [[ -z $token ]]; then
+	echo "✗ gh isn't signed in to $gh_host here; run \`gh auth login\`." >&2
+	exit 1
+fi
+
+# Run by `sh -c '...'` under the remote login shell, which may be fish, so no
+# single quotes or backslashes in here.
+remote_script="
+command -v gh > /dev/null || { echo gh is not installed on the PATH of a non-interactive shell; exit 1; }
+if [ -n \"\$GH_TOKEN\$GITHUB_TOKEN\" ]; then echo SSH_GH_ENV_TOKEN; fi
+env -u GH_TOKEN -u GITHUB_TOKEN gh auth login --hostname $gh_host --git-protocol https --with-token || exit 1
+login=\$(env -u GH_TOKEN -u GITHUB_TOKEN gh api --hostname $gh_host user --jq .login) || exit 1
+echo SSH_GH_OK \$login
+"
+
+failed=0
+for host in "${hosts[@]}"; do
+	if output=$(printf '%s\n' "$token" |
+		ssh -T -o BatchMode=yes -o LogLevel=ERROR "$host" "sh -c '$remote_script'" 2>&1) &&
+		[[ $output =~ SSH_GH_OK\ ([A-Za-z0-9-]+) ]]; then
+		echo "✓ $host: gh signed in to $gh_host as ${BASH_REMATCH[1]}"
+		if [[ $output == *SSH_GH_ENV_TOKEN* ]]; then
+			echo "  GH_TOKEN or GITHUB_TOKEN is set on $host, and gh uses that instead in shells where it's set."
+		fi
+	else
+		failed=1
+		echo "✗ $host: gh login failed:" >&2
+		printf '%s\n' "$output" | sed 's/^/    /' >&2
+	fi
+done
+exit $failed
