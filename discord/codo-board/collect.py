@@ -6,7 +6,7 @@ the ids are agent session ids from Zed's threads. It prints one line, MARKER
 followed by a JSON report.
 
 This runs on the workspace's system python (3.10), so it uses only the stdlib,
-and it only reads: no fetching, no changes to any worktree.
+and it only reads: no fetching, no changes to any worktree, and no locks.
 """
 
 import base64
@@ -51,9 +51,11 @@ class GitError(Exception):
 
 
 def git(cwd, *args):
+    # No optional locks: status would otherwise take index.lock to save what
+    # it refreshed, and make git fail for an agent working in the worktree.
     try:
         proc = subprocess.run(
-            ["git", *args],
+            ["git", "--no-optional-locks", *args],
             cwd=cwd,
             capture_output=True,
             text=True,
@@ -272,9 +274,70 @@ def codex_sessions(session_ids):
     return found
 
 
+# clyde's dev tunnel: its process (once the launcher has set up), and the
+# services `clyde tunnels expose` saved, which clyde writes with
+# yaml.safe_dump: "  NAME: PORT", or "  NAME:" with "    port: PORT" below.
+TUNNEL_COMMAND = "-m discord_clyde tunnels run"
+TUNNEL_CONFIG = "~/.config/clyde/tunnels.yaml"
+
+
+def run(*args):
+    """A command's output, or None if it failed or isn't installed."""
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def tunnel_services():
+    services, section, name = [], False, None
+    try:
+        with open(os.path.expanduser(TUNNEL_CONFIG)) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return services
+    for line in lines:
+        if line.startswith("services:"):
+            section = True
+        elif line[:1] not in ("", " "):
+            section = False
+        elif section and line.startswith("  ") and line[2:3] != " ":
+            name, _, value = line.strip().partition(":")
+            if value.strip().isdigit():
+                services.append([name, int(value)])
+        elif section and name and line.startswith("    port:"):
+            if (value := line.partition(":")[2].strip()).isdigit():
+                services.append([name, int(value)])
+    return services
+
+
+def tunnel():
+    """clyde's dev tunnel: whether it's up (and for how long), what's exposed,
+    and which TCP ports something is listening on."""
+    info = {
+        "domain": os.environ.get("CLOUDFLARE_TUNNEL_DOMAIN") or None,
+        "uptime": None,
+        "services": tunnel_services(),
+        "listening": [],
+    }
+    pids = (run("pgrep", "-f", "--", TUNNEL_COMMAND) or "").split()
+    if pids and (up := (run("ps", "-o", "etimes=", "-p", pids[0]) or "").strip()):
+        if up.isdigit():
+            info["uptime"] = int(up)
+    ports = set()
+    for line in (run("ss", "-Hltn") or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and (port := fields[3].rpartition(":")[2]).isdigit():
+            ports.add(int(port))
+    info["listening"] = sorted(ports)
+    return info
+
+
 def main():
     params = json.loads(base64.b64decode(sys.argv[1]))
     report = {"time": time.time(), "worktrees": [], "sessions": {}}
+    report["tunnel"] = tunnel()
     repo = find_repo(params.get("repos") or [])
     if repo is None:
         report["error"] = f"no repo at {', '.join(params.get('repos') or [])}"

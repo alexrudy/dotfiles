@@ -54,6 +54,8 @@ CODER_URL_FILE = Path.home() / "Library/Application Support/coderv2/url"
 
 DEFAULT_REPO = "/home/discord/dev/discord/discord"
 DEFAULT_PORT = 7788
+# What serves the tunnel's main address (discord-web; see `clyde tunnels run`).
+TUNNEL_MAIN_PORT = 3333
 # A page view refreshes the cache once it's this old.
 STALE_SECONDS = 60
 # How long pull request details last, by state (None: there was no PR).
@@ -927,6 +929,33 @@ class Workspace:
     error: str | None
     worktrees: list[Worktree]
     host: str  # What ssh (and so Zed) calls it.
+    # clyde's dev tunnel, from collect.py's tunnel(), if the report has one.
+    tunnel: dict | None = None
+
+    @property
+    def tunnel_up(self) -> bool:
+        return bool(self.tunnel and self.tunnel.get("uptime") is not None)
+
+    @property
+    def tunnel_addresses(self) -> list[tuple[str, str, int | None, bool]]:
+        """(name, url, port, listening) for each of the tunnel's addresses.
+
+        Made as clyde makes them (see its get_service_url).
+        """
+        if not self.tunnel or not (domain := self.tunnel.get("domain")):
+            return []
+        prefix = domain.removesuffix(".devtun.to")
+        found = [
+            ("main", f"https://{domain}", TUNNEL_MAIN_PORT),
+            ("meta", f"https://{domain}/~meta", None),
+        ]
+        for name, port in sorted(self.tunnel.get("services") or []):
+            dns_name = name.replace("_", "-")
+            found.append((name, f"https://{dns_name}--{prefix}.devtun.to", port))
+        listening = set(self.tunnel.get("listening") or [])
+        return [
+            (n, url, port, port is None or port in listening) for n, url, port in found
+        ]
 
     @property
     def repo_path(self) -> str | None:
@@ -981,7 +1010,15 @@ def build_board(cache: Cache, config: Config, zed: Zed) -> list[Workspace]:
         trees.sort(key=lambda t: -t.activity)
         workspaces.append(
             Workspace(
-                name, entry, kind, label, collected_at, error, trees, config.host(name)
+                name,
+                entry,
+                kind,
+                label,
+                collected_at,
+                error,
+                trees,
+                config.host(name),
+                report.get("tunnel"),
             )
         )
     workspaces.sort(key=lambda w: (KIND_ORDER.get(w.kind, 9), w.name))

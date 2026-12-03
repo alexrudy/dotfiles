@@ -166,6 +166,7 @@ code.branch.detached { color: var(--muted); }
 .tag { color: var(--muted); font-weight: 500; }
 .tag.zed { color: var(--accent); }
 .tag.op { color: var(--yellow); font-weight: 600; }
+.tag.tunnel { color: var(--green); text-decoration: none; }
 .chip.open { color: var(--green); }
 .chip.draft { color: var(--gray); }
 .chip.merged { color: var(--purple); }
@@ -203,7 +204,7 @@ code.branch.detached { color: var(--muted); }
 .add { color: var(--green); }
 .del { color: var(--red); }
 
-ul.threads, ul.changes, ul.commits {
+ul.threads, ul.changes, ul.commits, ul.tunnel {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -211,14 +212,17 @@ ul.threads, ul.changes, ul.commits {
   border: 1px solid var(--line);
   border-radius: 8px;
 }
-ul.threads li, ul.changes li, ul.commits li {
+ul.threads li, ul.changes li, ul.commits li, ul.tunnel li {
   display: flex;
   align-items: baseline;
   gap: 8px;
   padding: 7px 12px;
   border-bottom: 1px solid var(--line);
 }
-ul.threads li:last-child, ul.changes li:last-child, ul.commits li:last-child { border-bottom: none; }
+ul.threads li:last-child, ul.changes li:last-child, ul.commits li:last-child, ul.tunnel li:last-child { border-bottom: none; }
+ul.tunnel .name { min-width: 9ch; font-weight: 600; }
+ul.tunnel a { flex: 1; }
+ul.tunnel { margin-bottom: 22px; }
 .threads .title, .commits li > span:not(.when) { flex: 1; }
 .threads .elsewhere { font-size: 12px; color: var(--muted); }
 .when { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }

@@ -19,6 +19,25 @@
   </p>
 </section>
 {{ m.stale_note(ws) }}
+{% if ws.tunnel and (ws.tunnel_up or ws.tunnel.services) %}
+<section>
+  <h2>Dev tunnel</h2>
+  {% if ws.tunnel_up %}
+  <p class="muted small">Up, started {{ (ws.collected_at - ws.tunnel.uptime)|ago }}.</p>
+  <ul class="tunnel">
+    {% for name, url, port, listening in ws.tunnel_addresses %}
+    <li>
+      <span class="name">{{ name }}</span>
+      <a class="mono" href="{{ url }}">{{ url }}</a>
+      {% if port and not listening %}<span class="tag op">:{{ port }} down</span>{% elif port %}<span class="muted small">:{{ port }}</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">Not running; {{ ws.tunnel.services|length }} service{{ "s" if ws.tunnel.services|length != 1 }} exposed. Start it with <code>codo tunnel {{ ws.name }}</code>.</p>
+  {% endif %}
+</section>
+{% endif %}
 {% if rows %}
 {{ m.worktree_table(rows, show_workspace=False) }}
 {% elif not ws.error %}

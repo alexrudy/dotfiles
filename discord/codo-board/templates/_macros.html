@@ -99,10 +99,19 @@
 {% endif %}
 {%- endmacro %}
 
+{# A link to the workspace's dev tunnel, while it's up. #}
+{% macro tunnel_tag(ws) -%}
+{% if ws.tunnel_up %}
+{% set main = ws.tunnel_addresses[0] if ws.tunnel_addresses else none %}
+<a class="tag tunnel" {% if main %}href="{{ main[1] }}"{% endif %} title="dev tunnel up, started {{ (ws.collected_at - ws.tunnel.uptime)|ago }}">⇅ tunnel</a>
+{%- endif %}
+{%- endmacro %}
+
 {% macro workspace_chip(ws) -%}
 <span class="workspace-chip" title="{{ ws.host }}">
   <span class="dot {{ ws.kind }}" title="{{ ws.label }}"></span><a href="{{ url_for('workspace', workspace=ws.name) }}">{{ ws.name }}</a>
   <span class="muted small">{{ ws.label }}</span>
+  {{ tunnel_tag(ws) }}
   {% if coder_url %}<a class="small" href="{{ coder_url }}/@{{ ws.entry.owner_name }}/{{ ws.name }}">coder ↗</a>{% endif %}
 </span>
 {%- endmacro %}
