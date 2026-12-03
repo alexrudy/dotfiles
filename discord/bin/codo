@@ -7,7 +7,7 @@
 
 Commands act on all workspaces except those matching an entry in the `exclude`
 list of codo.toml (in the directory above this script), unless they're given
-workspaces by name: `login <workspace>`, `forward`, `tunnel`, and `-w` for
+workspaces by name: `login <workspace>`, `gh-login <workspace>`, `forward`, `tunnel`, and `-w` for
 start, stop and restart.
 """
 
@@ -113,6 +113,8 @@ ADC_LINE = re.compile(r"CODO_ADC:(?P<adc>[A-Za-z0-9+/=]+)")
 WRITE_ADC = "; ".join(
     [
         "set -e",
+        # Don't replace good credentials with nothing if they didn't arrive.
+        'if [ -z "$CODO_ADC" ]; then echo "codo: no credentials arrived"; exit 1; fi',
         f'f="{ADC_FILE}"',
         'mkdir -p "$(dirname "$f")"',
         "umask 077",
@@ -121,6 +123,25 @@ WRITE_ADC = "; ".join(
         "echo CODO_OK",
     ]
 )
+
+# Signing gh in on a workspace with this machine's token, from $CODO_GH_TOKEN
+# (sent with SendEnv). This machine keeps it in the keychain, so there's no
+# hosts.yml to copy; the workspace's gh writes its own. GH_TOKEN or
+# GITHUB_TOKEN in the environment would make gh refuse (and, later, ignore
+# hosts.yml), so they're cleared for the login and reported.
+GH_HOST = "github.com"
+GH_LOGIN = "; ".join(
+    [
+        "set -e",
+        'if [ -z "$CODO_GH_TOKEN" ]; then echo "codo: no token arrived"; exit 1; fi',
+        "if ! command -v gh > /dev/null; then echo codo: gh is not installed; exit 1; fi",
+        'if [ -n "$GH_TOKEN$GITHUB_TOKEN" ]; then echo CODO_ENV_TOKEN; fi',
+        'printf %s "$CODO_GH_TOKEN" | env -u GH_TOKEN -u GITHUB_TOKEN '
+        f"gh auth login --hostname {GH_HOST} --git-protocol https --with-token",
+        f'echo "CODO_OK $(env -u GH_TOKEN -u GITHUB_TOKEN gh api --hostname {GH_HOST} user --jq .login)"',
+    ]
+)
+GH_OK = re.compile(r"CODO_OK (?P<login>[A-Za-z0-9-]+)")
 
 # `codo forward` keeps track of its background `clyde coder forward` here.
 FORWARD_DIR = (
@@ -710,7 +731,7 @@ def repo_script(snippet: str, repos: list[str]) -> str:
     Workspaces lay the repo out differently, hence the list.
     """
     dirs = " ".join(shlex.quote(repo) for repo in repos)
-    # stdin from /dev/null: coder ssh's pty never sends EOF, so anything that
+    # stdin from /dev/null: the ssh pty never sends EOF, so anything that
     # prompts (like clyde offering to file a helpdesk report) would hang forever.
     return (
         f"exec < /dev/null; for dir in {dirs}; do "
@@ -828,30 +849,44 @@ def login(workspace: str) -> int:
     return 1
 
 
-def sh_command(workspace: str, script: str) -> list[str]:
-    """The `coder ssh` command line to run a POSIX sh script on a workspace.
+def sh_command(
+    workspace: str, script: str, send_env: list[str] | None = None
+) -> list[str]:
+    """The ssh command line to run a POSIX sh script on a workspace.
 
-    coder ssh joins its arguments with spaces for the workspace's login shell
-    (fish), so pass one pre-quoted `sh -c` command. fish treats backslashes in
-    single quotes differently from sh, so scripts must not contain any.
+    OpenSSH rather than `coder ssh`, so it reuses the shared connection to the
+    workspace (ControlMaster, in ~/.ssh/conf.d/discord.config) instead of
+    paying seconds to set one up. -tt gives it a pty, as coder ssh does, so
+    clyde and friends print the same progress (and stderr comes with stdout).
+
+    The workspace's login shell (fish) runs the command, so pass one
+    pre-quoted `sh -c` command. fish treats backslashes in single quotes
+    differently from sh, so scripts must not contain any.
     """
     assert "\\" not in script
-    return ["coder", "ssh", workspace, "--", shlex.join(["sh", "-c", script])]
+    options = ["-tt", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR"]
+    if send_env:
+        # A shared connection only forwards the variables in the SendEnv of
+        # whichever ssh started it, and silently drops the rest, so commands
+        # that send env get a connection of their own.
+        options += ["-S", "none"]
+    for name in send_env or []:
+        options += ["-o", f"SendEnv={name}"]
+    return ["ssh", *options, f"coder.{workspace}", shlex.join(["sh", "-c", script])]
 
 
 def remote_sh(
     workspace: str, script: str, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess:
     """Run a POSIX sh script on a workspace, with `env` set in its environment."""
-    # Passing env through CODER_SSH_ENV keeps values (like credentials) out of
-    # process arguments, and out of stdin, which coder echoes through a pty.
-    ssh_env = ",".join(f"{key}={value}" for key, value in (env or {}).items())
+    # SendEnv passes values (like credentials) from our environment, keeping
+    # them out of process arguments, and out of stdin, which the pty echoes.
     return subprocess.run(
-        sh_command(workspace, script),
+        sh_command(workspace, script, list(env or {})),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        env={**os.environ, "CODER_SSH_ENV": ssh_env} if env else None,
+        env={**os.environ, **env} if env else None,
     )
 
 
@@ -923,6 +958,48 @@ def login_everywhere(excludes: list[str]) -> int:
                 console.print(f"[red]✗[/] {name}: {escape(error)}")
             else:
                 console.print(f"[green]✓[/] {name}: ADC copied")
+    return 1 if failed else 0
+
+
+def gh_login(workspace: str | None, excludes: list[str]) -> int:
+    """Sign gh in on workspaces as this machine's gh is signed in."""
+    proc = subprocess.run(
+        ["gh", "auth", "token", "--hostname", GH_HOST], capture_output=True, text=True
+    )
+    if proc.returncode or not (token := proc.stdout.strip()):
+        console.print(f"[red]✗[/] gh isn't signed in to {GH_HOST} here; run `gh auth login`.")
+        return 1
+    if workspace:
+        targets = [workspace]
+    elif not (targets := sorted(w["name"] for w in pick_active(excludes))):
+        console.print("No running workspaces.")
+        return 1
+    console.print(f"Signing gh in on {', '.join(targets)} with this machine's token.")
+
+    def sign_in(name: str) -> tuple[str, str | None, bool]:
+        """(account or error, whether an environment token overrides it)."""
+        result = remote_sh(name, GH_LOGIN, {"CODO_GH_TOKEN": token})
+        # Never show the output beyond its last line: just in case.
+        if result.returncode == 0 and (match := GH_OK.search(result.stdout)):
+            return match["login"], None, "CODO_ENV_TOKEN" in result.stdout
+        return "", failure(result), False
+
+    failed = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        futures = {pool.submit(sign_in, name): name for name in targets}
+        for future in concurrent.futures.as_completed(futures):
+            name = futures[future]
+            account, error, overridden = future.result()
+            if error:
+                failed += 1
+                console.print(f"[red]✗[/] {name}: {escape(error)}")
+                continue
+            console.print(f"[green]✓[/] {name}: gh signed in as [bold]{account}")
+            if overridden:
+                console.print(
+                    f"[yellow]  GH_TOKEN or GITHUB_TOKEN is set on {name}, and gh "
+                    "uses that instead in shells where it's set."
+                )
     return 1 if failed else 0
 
 
@@ -1275,20 +1352,46 @@ SERVICE_SPEC = re.compile(
 )
 
 
+# The services `clyde tunnels expose` saved, as "codo-service: NAME PORT"
+# lines. clyde writes it with yaml.safe_dump: each service is either
+# "  NAME: PORT" or "  NAME:" with "    port: PORT" (among other keys) below.
+TUNNEL_SERVICES = (
+    'f="$HOME/.config/clyde/tunnels.yaml"; if [ -f "$f" ]; then awk '
+    "'/^services:/ { s = 1; next } /^[^ ]/ { s = 0 } "
+    's && /^  [^ ]/ { n = $1; sub(/:$/, "", n); if ($2 != "") print "codo-service: " n " " $2 } '
+    's && /^    port:/ { print "codo-service: " n " " $2 }'
+    '\' "$f"; fi'
+)
 # Reports on the tunnel without changing anything: whether it's running (and
-# for how many seconds), which TCP ports are listening, then the addresses.
+# for how many seconds), which TCP ports are listening, and what's exposed.
+# It reads clyde's config itself: `clyde tunnels list` takes seconds to start.
 TUNNEL_STATUS = "; ".join(
     [
         f"pid=$({TUNNEL_PGREP} | head -n 1)",
         'if [ -n "$pid" ]; then echo "codo-tunnel: $(ps -o etimes= -p "$pid" | tr -d " ")"; '
         'else echo "codo-tunnel: none"; fi',
         "echo \"codo-listening: $(ss -Hltn | awk '{print $4}' | sed 's/.*://' | sort -un | xargs echo)\"",
-        TUNNEL_URLS,
+        'echo "codo-domain: $CLOUDFLARE_TUNNEL_DOMAIN"',
+        TUNNEL_SERVICES,
     ]
 )
 # What serves the main address (discord-web; see `clyde tunnels run`).
 TUNNEL_MAIN_PORT = 3333
-TUNNEL_SERVICE_PORT = re.compile(r"\(:(?P<port>\d+)\)")
+
+
+def tunnel_addresses(
+    domain: str, services: list[tuple[str, int]]
+) -> list[tuple[str, str, int | None]]:
+    """The tunnel's addresses, as clyde makes them (see its get_service_url)."""
+    prefix = domain.removesuffix(".devtun.to")
+    addresses: list[tuple[str, str, int | None]] = [
+        ("main", f"https://{domain}", TUNNEL_MAIN_PORT),
+        ("meta dashboard", f"https://{domain}/~meta", None),
+    ]
+    for name, port in sorted(services):
+        dns_name = name.replace("_", "-")
+        addresses.append((name, f"https://{dns_name}--{prefix}.devtun.to", port))
+    return addresses
 
 
 @dc.dataclass
@@ -1310,18 +1413,21 @@ class TunnelStatus:
             return status
         if (value := state.removeprefix("codo-tunnel: ").strip()).isdigit():
             status.uptime = int(value)
+        domain, services = "", []
         for line in lines:
-            line = ANSI_ESCAPE.sub("", line).rstrip()
-            if line.startswith("codo-listening: "):
-                ports = line.removeprefix("codo-listening: ").split()
+            line = ANSI_ESCAPE.sub("", line).strip()
+            key, _, value = line.partition(": ")
+            if key == "codo-listening":
+                ports = value.split()
                 status.listening = {int(port) for port in ports if port.isdigit()}
-            elif match := TUNNEL_URL_LINE.match(line):
-                name = match["name"].strip()
-                if port := TUNNEL_SERVICE_PORT.search(name):
-                    name, number = name[: port.start()].strip(), int(port["port"])
-                else:
-                    number = TUNNEL_MAIN_PORT if name == "main" else None
-                status.addresses.append((name, match["url"], number))
+            elif key == "codo-domain":
+                domain = value.strip()
+            elif key == "codo-service":
+                name, _, port = value.partition(" ")
+                if port.strip().isdigit():
+                    services.append((name, int(port)))
+        if domain:  # Without one, there's no tunnel to have addresses.
+            status.addresses = tunnel_addresses(domain, services)
         return status
 
 
@@ -1480,6 +1586,16 @@ def main() -> int:
         "recently used running workspace and copy its ADC to the other "
         "running, non-excluded ones",
     )
+    sub = commands.add_parser(
+        "gh-login",
+        help="sign the gh CLI in on workspaces with this machine's gh token",
+    )
+    sub.add_argument(
+        "workspace",
+        nargs="?",
+        help="sign in on just this workspace. By default, every running, "
+        "non-excluded one",
+    )
     commands.add_parser(
         "fetch",
         help="run `git fetch origin main` in the repo on each workspace, "
@@ -1558,6 +1674,8 @@ def main() -> int:
         if args.workspace:
             return login(args.workspace)
         return login_everywhere(excludes)
+    if args.command == "gh-login":
+        return gh_login(args.workspace, excludes)
     if args.command == "fetch":
         return run_in_repo([FETCH], repos, excludes)
     if args.command in ("tunnel", "tun"):
