@@ -1,0 +1,229 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyobjc-framework-EventKit"]
+# ///
+"""Add a buffer event before each run of back-to-back meetings.
+
+Reads and writes the macOS calendar database (EventKit), which is shared by
+Calendar.app and Fantastical. To include Google Calendar, add the Google
+account under System Settings > Internet Accounts; macOS handles the sign-in,
+so no custom OAuth app is needed. Events created here sync back to Google.
+
+A "meeting" is a timed, non-cancelled, non-declined, busy event that has other
+attendees (use --include-solo to count events without attendees) and whose
+title doesn't contain "focus time" (see --exclude-title). Excluded events still
+block time when checking whether a buffer collides. Meetings
+chain into one sequence when each starts within --gap minutes of the previous
+one ending (overlaps chain too). A buffer is added before the first meeting of
+every sequence with at least --min-meetings meetings, unless the buffer would
+start before --earliest (09:30), be in the past, would collide with another event, or already exists. Rerunning
+is safe.
+
+The first run triggers a macOS prompt to let your terminal access Calendar.
+"""
+
+import argparse
+import sys
+import threading
+from dataclasses import dataclass
+from datetime import datetime
+from datetime import timedelta
+
+import EventKit as EK
+from Foundation import NSDate
+
+# Written into the notes of created events so reruns can recognise them.
+MARKER = "[meeting-buffer]"
+
+# There are two iCloud calendars named "Work", so default to one by identifier.
+# --calendar accepts a calendar title or identifier.
+DEFAULT_CALENDAR = "F71FF17C-22B6-4583-A6EB-4B71E768AF2C"
+
+EVENT_STATUS_CANCELED = 3
+PARTICIPANT_STATUS_DECLINED = 3
+AVAILABILITY_FREE = 1
+
+
+@dataclass
+class Meeting:
+    title: str
+    start: datetime
+    end: datetime
+
+
+def to_dt(d) -> datetime:
+    return datetime.fromtimestamp(d.timeIntervalSince1970()).astimezone()
+
+
+def to_ns(dt: datetime):
+    return NSDate.dateWithTimeIntervalSince1970_(dt.timestamp())
+
+
+def fmt(dt: datetime) -> str:
+    return dt.strftime("%a %H:%M")
+
+
+def get_store():
+    store = EK.EKEventStore.alloc().init()
+    done = threading.Event()
+    result = {}
+
+    def callback(granted, error):
+        result["granted"], result["error"] = granted, error
+        done.set()
+
+    store.requestFullAccessToEventsWithCompletion_(callback)
+    done.wait()
+    if not result["granted"]:
+        sys.exit(
+            "Calendar access denied. Enable it for your terminal in System "
+            f"Settings > Privacy & Security > Calendars. ({result['error']})"
+        )
+    return store
+
+
+def is_declined(ev) -> bool:
+    return any(
+        p.isCurrentUser() and p.participantStatus() == PARTICIPANT_STATUS_DECLINED
+        for p in ev.attendees() or []
+    )
+
+
+def is_buffer(ev) -> bool:
+    return MARKER in (ev.notes() or "")
+
+
+def is_meeting(ev, include_solo: bool, exclude_titles: list[str]) -> bool:
+    title = (ev.title() or "").lower()
+    return (
+        not ev.isAllDay()
+        and not any(t.lower() in title for t in exclude_titles)
+        and not is_buffer(ev)
+        and ev.status() != EVENT_STATUS_CANCELED
+        and ev.availability() != AVAILABILITY_FREE
+        and not is_declined(ev)
+        and (include_solo or bool(ev.attendees()))
+    )
+
+
+def sequences(meetings: list[Meeting], gap: timedelta) -> list[list[Meeting]]:
+    out: list[list[Meeting]] = []
+    cur_end = None
+    for m in sorted(meetings, key=lambda m: m.start):
+        if cur_end is not None and m.start - cur_end <= gap:
+            out[-1].append(m)
+            cur_end = max(cur_end, m.end)
+        else:
+            out.append([m])
+            cur_end = m.end
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--days", type=int, default=1, help="days to cover, starting today (default 1)")
+    ap.add_argument("--buffer", type=int, default=10, metavar="MIN", help="buffer length (default 10)")
+    ap.add_argument("--gap", type=int, default=0, metavar="MIN", help="max gap that still counts as back-to-back (default 0)")
+    ap.add_argument("--min-meetings", type=int, default=2, help="meetings needed to form a sequence (default 2)")
+    ap.add_argument("--title", default="Buffer", help="title for created events")
+    ap.add_argument(
+        "--calendar", default=DEFAULT_CALENDAR, metavar="TITLE|ID",
+        help="calendar to add buffers to (default: my iCloud Work calendar)",
+    )
+    ap.add_argument(
+        "--exclude-title", action="append", metavar="TEXT",
+        help="ignore events whose title contains TEXT, case-insensitive; repeatable (default: 'focus time')",
+    )
+    ap.add_argument(
+        "--earliest", default="09:30", metavar="HH:MM",
+        help="don't add buffers starting before this time of day (default 09:30)",
+    )
+    ap.add_argument("--include-solo", action="store_true", help="count events with no attendees as meetings")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="show what would be added")
+    args = ap.parse_args()
+    exclude_titles = args.exclude_title or ["focus time"]
+    try:
+        earliest = datetime.strptime(args.earliest, "%H:%M").time()
+    except ValueError:
+        ap.error("--earliest must look like HH:MM")
+
+    store = get_store()
+
+    matches = [
+        c
+        for c in store.calendarsForEntityType_(EK.EKEntityTypeEvent)
+        if args.calendar in (c.calendarIdentifier(), c.title())
+    ]
+    if not matches:
+        sys.exit(f"No calendar matching {args.calendar!r}")
+    if len(matches) > 1:
+        ids = ", ".join(f"{c.calendarIdentifier()} ({c.source().title()})" for c in matches)
+        sys.exit(f"Several calendars match {args.calendar!r}; pass an identifier: {ids}")
+    target = matches[0]
+    if not target.allowsContentModifications():
+        sys.exit(f"Calendar {target.title()!r} is read-only")
+
+    now = datetime.now().astimezone()
+    day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    window_end = day0 + timedelta(days=args.days)
+    pred = store.predicateForEventsWithStartDate_endDate_calendars_(to_ns(day0), to_ns(window_end), None)
+    events = list(store.eventsMatchingPredicate_(pred) or [])
+
+    meetings = [
+        Meeting(ev.title() or "(no title)", to_dt(ev.startDate()), to_dt(ev.endDate()))
+        for ev in events
+        if is_meeting(ev, args.include_solo, exclude_titles)
+    ]
+    existing = [(to_dt(ev.startDate()), to_dt(ev.endDate())) for ev in events if is_buffer(ev)]
+    # Everything timed that blocks time, for collision checks.
+    busy = [
+        (to_dt(ev.startDate()), to_dt(ev.endDate()))
+        for ev in events
+        if not ev.isAllDay()
+        and not is_buffer(ev)
+        and ev.status() != EVENT_STATUS_CANCELED
+        and ev.availability() != AVAILABILITY_FREE
+        and not is_declined(ev)
+    ]
+
+    buf = timedelta(minutes=args.buffer)
+    added = 0
+    for seq in sequences(meetings, timedelta(minutes=args.gap)):
+        if len(seq) < args.min_meetings:
+            continue
+        first = seq[0]
+        start, end = first.start - buf, first.start
+        label = f"{fmt(start)}-{end:%H:%M} before {first.title!r} ({len(seq)} meetings)"
+        if start < now:
+            print(f"skip  {label}: already past")
+        elif start.time() < earliest:
+            print(f"skip  {label}: before {args.earliest}")
+        elif any(s == start and e == end for s, e in existing):
+            print(f"have  {label}")
+        elif any(s < end and e > start for s, e in busy):
+            print(f"skip  {label}: collides with another event")
+        elif args.dry_run:
+            print(f"would add {label}")
+        else:
+            ev = EK.EKEvent.eventWithEventStore_(store)
+            ev.setTitle_(args.title)
+            ev.setStartDate_(to_ns(start))
+            ev.setEndDate_(to_ns(end))
+            ev.setCalendar_(target)
+            ev.addAlarm_(EK.EKAlarm.alarmWithRelativeOffset_(0))  # alert at start
+            ev.setNotes_(f"{MARKER}\nBuffer before back-to-back meetings.")
+            ok, err = store.saveEvent_span_error_(ev, EK.EKSpanThisEvent, None)
+            if not ok:
+                sys.exit(f"Failed to save event: {err}")
+            print(f"added {label}")
+            added += 1
+
+    if not meetings:
+        print("No meetings found in range.")
+    elif not added and not args.dry_run:
+        print("Nothing to add.")
+
+
+if __name__ == "__main__":
+    main()
