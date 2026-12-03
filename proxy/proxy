@@ -1,0 +1,457 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Name local and remote apps: board.localhost -> a port here, or a port over ssh.
+
+    proxy add board 5000          # http://board.localhost -> 127.0.0.1:5000
+    proxy add wiki devbox:3000    # http://wiki.localhost  -> ssh -L to devbox:3000
+    proxy rm wiki
+    proxy ls
+    proxy setup                   # one-time: caddy, launchd (dnsmasq if not .localhost)
+    proxy daemon                  # what launchd runs
+
+`add` and `rm` only edit ~/.config/proxy/apps.toml. The daemon notices the
+change, rewrites the Caddyfile, reloads Caddy, and starts or stops tunnels.
+See README.md for the design.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+CONFIG_DIR = Path(os.environ.get("PROXY_HOME", "~/.config/proxy")).expanduser()
+APPS_FILE = CONFIG_DIR / "apps.toml"
+CADDYFILE = CONFIG_DIR / "Caddyfile"
+# *.localhost resolves to loopback on its own (macOS, browsers), so no DNS setup.
+# Other domains (e.g. "test") need dnsmasq and /etc/resolver; setup handles that.
+DEFAULT_DOMAIN = "localhost"
+TUNNEL_PORTS = range(20000, 21000)
+HTTP_PORT = 80
+LABEL = "com.alexrudy.proxy"
+HERE = Path(__file__).resolve().parent
+BREW = Path("/opt/homebrew")
+NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
+
+
+class Error(Exception):
+    """A problem to report in one line, without a traceback."""
+
+
+# --- registry ---------------------------------------------------------------
+
+
+@dataclass
+class App:
+    name: str
+    port: int  # port on the local machine, or on the ssh host when `ssh` is set
+    ssh: str | None = None  # ssh host; None means the app runs here
+    local_port: int | None = None  # tunnel's listening port (remote apps only)
+    rewrite_host: bool = False  # send the upstream's host:port as Host
+
+    @property
+    def upstream_port(self) -> int:
+        return self.local_port if self.ssh else self.port
+
+    @property
+    def target(self) -> str:
+        return f"{self.ssh}:{self.port}" if self.ssh else str(self.port)
+
+
+@dataclass
+class Registry:
+    domain: str
+    apps: dict[str, App]
+
+    def url(self, app: App) -> str:
+        return f"http://{app.name}.{self.domain}"
+
+
+def load() -> Registry:
+    if not APPS_FILE.exists():
+        return Registry(DEFAULT_DOMAIN, {})
+    with APPS_FILE.open("rb") as f:
+        data = tomllib.load(f)
+    apps = {
+        name: App(
+            name=name,
+            port=a["port"],
+            ssh=a.get("ssh"),
+            local_port=a.get("local_port"),
+            rewrite_host=a.get("rewrite_host", False),
+        )
+        for name, a in data.get("apps", {}).items()
+    }
+    return Registry(data.get("domain", DEFAULT_DOMAIN), apps)
+
+
+def atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+        f.write(text)
+    os.replace(f.name, path)
+
+
+def save(reg: Registry) -> None:
+    lines = [f'domain = "{reg.domain}"', ""]
+    for app in sorted(reg.apps.values(), key=lambda a: a.name):
+        lines.append(f"[apps.{app.name}]")
+        if app.ssh:
+            lines.append(f'ssh = "{app.ssh}"')
+        lines.append(f"port = {app.port}")
+        if app.local_port:
+            lines.append(f"local_port = {app.local_port}")
+        if app.rewrite_host:
+            lines.append("rewrite_host = true")
+        lines.append("")
+    atomic_write(APPS_FILE, "\n".join(lines))
+
+
+def port_free(port: int) -> bool:
+    with socket.socket() as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def allocate_tunnel_port(reg: Registry) -> int:
+    used = {a.local_port for a in reg.apps.values()}
+    for port in TUNNEL_PORTS:
+        if port not in used and port_free(port):
+            return port
+    raise Error(f"no free tunnel port in {TUNNEL_PORTS.start}-{TUNNEL_PORTS.stop - 1}")
+
+
+def is_up(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+# --- commands ---------------------------------------------------------------
+
+
+def parse_target(target: str) -> tuple[str | None, int]:
+    host, sep, port = target.rpartition(":")
+    if not sep:
+        host, port = "", target
+    if not port.isdigit() or not 0 < int(port) < 65536:
+        raise Error(f"bad target {target!r}: want PORT or HOST:PORT")
+    return (None if host in ("", "localhost", "127.0.0.1") else host), int(port)
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    name = args.name.lower()
+    if not NAME_RE.match(name):
+        raise Error(f"bad name {args.name!r}: use lowercase letters, digits, hyphens")
+    ssh, port = parse_target(args.target)
+    reg = load()
+    existing = reg.apps.get(name)
+    if existing and not args.force:
+        raise Error(f"{name} already points at {existing.target}; use --force")
+    local_port = None
+    if ssh:
+        # Keep the old tunnel port when re-adding, so nothing needlessly restarts.
+        local_port = existing.local_port if existing and existing.ssh else None
+        local_port = local_port or allocate_tunnel_port(reg)
+    reg.apps[name] = App(name, port, ssh, local_port, args.rewrite_host)
+    save(reg)
+    print(f"{reg.url(reg.apps[name])} -> {reg.apps[name].target}")
+
+
+def cmd_rm(args: argparse.Namespace) -> None:
+    reg = load()
+    if args.name not in reg.apps:
+        raise Error(f"no app named {args.name}")
+    del reg.apps[args.name]
+    save(reg)
+
+
+def cmd_ls(args: argparse.Namespace) -> None:
+    reg = load()
+    rows = [
+        (
+            "up" if is_up(a.upstream_port) else "down",
+            reg.url(a),
+            a.target,
+        )
+        for a in sorted(reg.apps.values(), key=lambda a: a.name)
+    ]
+    if not rows:
+        print("no apps; try: proxy add NAME [HOST:]PORT")
+    for row in rows:
+        print("{:<5} {:<32} {}".format(*row))
+
+
+# --- daemon -----------------------------------------------------------------
+
+
+def render_caddyfile(reg: Registry) -> str:
+    out = [
+        "{",
+        "\tauto_https off",
+        f"\thttp_port {HTTP_PORT}",
+        "\tadmin localhost:2019",
+        "}",
+        "",
+    ]
+    for app in sorted(reg.apps.values(), key=lambda a: a.name):
+        upstream = f"127.0.0.1:{app.upstream_port}"
+        out.append(f"http://{app.name}.{reg.domain} {{")
+        # Unprivileged processes can only bind port 80 on the wildcard
+        # address, so refuse anything that isn't from this machine.
+        out += ["\t@remote not remote_ip 127.0.0.1 ::1", "\tabort @remote"]
+        if app.rewrite_host:
+            out += [
+                f"\treverse_proxy {upstream} {{",
+                "\t\theader_up Host {upstream_hostport}",
+                "\t}",
+            ]
+        else:
+            out.append(f"\treverse_proxy {upstream}")
+        out += ["}", ""]
+    return "\n".join(out)
+
+
+class Tunnel:
+    """One `ssh -N -L`, restarted with backoff whenever it exits."""
+
+    def __init__(self, app: App):
+        self.app = app
+        self.proc: subprocess.Popen | None = None
+        self.started = 0.0
+        self.delay = 1.0
+        self.retry_at = 0.0
+
+    @property
+    def key(self) -> tuple:
+        return (self.app.ssh, self.app.port, self.app.local_port)
+
+    def tick(self) -> None:
+        now = time.monotonic()
+        if self.proc and self.proc.poll() is not None:
+            log(f"{self.app.name}: tunnel to {self.app.target} exited ({self.proc.returncode})")
+            # A tunnel that stayed up a while starts over at a short delay.
+            self.delay = 1.0 if now - self.started > 30 else min(self.delay * 2, 60.0)
+            self.retry_at = now + self.delay
+            self.proc = None
+        if self.proc is None and now >= self.retry_at:
+            self.start()
+
+    def start(self) -> None:
+        a = self.app
+        log(f"{a.name}: tunnel 127.0.0.1:{a.local_port} -> {a.ssh}:{a.port}")
+        self.started = time.monotonic()
+        self.proc = subprocess.Popen(
+            [
+                "ssh", "-N",
+                "-L", f"127.0.0.1:{a.local_port}:localhost:{a.port}",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "BatchMode=yes",
+                a.ssh,
+            ],
+            stdin=subprocess.DEVNULL,
+        )
+
+    def stop(self) -> None:
+        stop_process(self.proc)
+        self.proc = None
+
+
+def stop_process(proc: subprocess.Popen | None) -> None:
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def log(msg: str) -> None:
+    print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+
+
+def find_caddy() -> str:
+    caddy = shutil.which("caddy") or str(BREW / "bin/caddy")
+    if not Path(caddy).exists():
+        raise Error("caddy not found; run: proxy setup")
+    return caddy
+
+
+def cmd_daemon(args: argparse.Namespace) -> None:
+    caddy = find_caddy()
+    tunnels: dict[str, Tunnel] = {}
+    caddy_proc: subprocess.Popen | None = None
+    stopping = False
+
+    def on_signal(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    seen = None  # (mtime) of apps.toml last applied
+    while not stopping:
+        mtime = APPS_FILE.stat().st_mtime_ns if APPS_FILE.exists() else 0
+        if mtime != seen:
+            seen = mtime
+            try:
+                reg = load()
+            except (tomllib.TOMLDecodeError, KeyError) as e:
+                log(f"ignoring unreadable {APPS_FILE}: {e!r}")
+            else:
+                # Tunnels: stop removed/changed ones, create new ones.
+                wanted = {n: a for n, a in reg.apps.items() if a.ssh}
+                for name in list(tunnels):
+                    if name not in wanted or tunnels[name].key != Tunnel(wanted[name]).key:
+                        tunnels.pop(name).stop()
+                for name, app in wanted.items():
+                    tunnels.setdefault(name, Tunnel(app))
+                # Caddy: write config, then start or hot-reload.
+                atomic_write(CADDYFILE, render_caddyfile(reg))
+                cfg = ["--config", str(CADDYFILE), "--adapter", "caddyfile"]
+                if caddy_proc and caddy_proc.poll() is None:
+                    r = subprocess.run([caddy, "reload", *cfg], capture_output=True, text=True)
+                    if r.returncode:
+                        log(f"caddy reload failed:\n{r.stderr}")
+                    else:
+                        log(f"reloaded: {len(reg.apps)} app(s)")
+        if caddy_proc is None or caddy_proc.poll() is not None:
+            if caddy_proc:
+                log(f"caddy exited ({caddy_proc.returncode}); restarting")
+                time.sleep(2)
+            if CADDYFILE.exists():
+                caddy_proc = subprocess.Popen(
+                    [caddy, "run", "--config", str(CADDYFILE), "--adapter", "caddyfile"],
+                    stdin=subprocess.DEVNULL,
+                )
+        for t in tunnels.values():
+            t.tick()
+        time.sleep(1)
+
+    for t in tunnels.values():
+        t.stop()
+    stop_process(caddy_proc)
+
+
+# --- setup ------------------------------------------------------------------
+
+DNSMASQ_CONF = BREW / "etc/dnsmasq.conf"
+# Answer AAAA locally too: if it's forwarded upstream, the negative reply can
+# make macOS treat the whole name as nonexistent, even with a good A record.
+DNSMASQ_LINES = [
+    "listen-address=127.0.0.1",
+    "bind-interfaces",
+    "local=/{domain}/",
+    "address=/{domain}/127.0.0.1",
+    "address=/{domain}/::1",
+]
+AGENT = Path(f"~/Library/LaunchAgents/{LABEL}.plist").expanduser()
+
+
+def cmd_setup(args: argparse.Namespace) -> None:
+    reg = load()
+    todo: list[str] = []  # things needing sudo; printed, not run
+
+    if not shutil.which("caddy") and not (BREW / "bin/caddy").exists():
+        print("installing caddy")
+        subprocess.run(["brew", "install", "caddy"], check=True)
+
+    if not APPS_FILE.exists():
+        save(reg)
+
+    needs_dns = reg.domain != "localhost"
+    want = [line.format(domain=reg.domain) for line in DNSMASQ_LINES] if needs_dns else []
+    have = DNSMASQ_CONF.read_text() if DNSMASQ_CONF.exists() else ""
+    missing = [line for line in want if line not in have.splitlines()]
+    if missing:
+        DNSMASQ_CONF.write_text(have.rstrip("\n") + "\n\n# proxy\n" + "\n".join(missing) + "\n")
+        print(f"updated {DNSMASQ_CONF}")
+
+    resolver = Path(f"/etc/resolver/{reg.domain}")
+    if needs_dns and not resolver.exists():
+        todo += [
+            "sudo mkdir -p /etc/resolver",
+            f"echo 'nameserver 127.0.0.1' | sudo tee {resolver}",
+        ]
+    running = subprocess.run(["pgrep", "-x", "dnsmasq"], capture_output=True).returncode == 0
+    if not needs_dns:
+        pass
+    elif missing and running:
+        todo.append("sudo brew services restart dnsmasq")
+    elif not running:
+        todo.append("sudo brew services start dnsmasq")
+
+    uv = shutil.which("uv")
+    if not uv:
+        raise Error("uv not found on PATH")
+    # launchd has no login shell, so give it a PATH with uv, caddy and ssh.
+    path = ":".join(dict.fromkeys([str(Path(uv).parent), str(BREW / "bin"), "/usr/local/bin", "/usr/bin", "/bin"]))
+    plist = (
+        (HERE / f"{LABEL}.plist").read_text()
+        .replace("__UV__", uv).replace("__PROXY__", str(HERE / "proxy")).replace("__PATH__", path)
+    )
+    if not AGENT.exists() or AGENT.read_text() != plist:
+        AGENT.parent.mkdir(parents=True, exist_ok=True)
+        AGENT.write_text(plist)
+        uid = os.getuid()
+        subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], capture_output=True)
+        subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(AGENT)], check=True)
+        print("started launchd agent")
+
+    if todo:
+        print("\nrun these (need sudo):")
+        print("\n".join(f"  {c}" for c in todo))
+    else:
+        print("ok")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    a = sub.add_parser("add", help="add or replace an app")
+    a.add_argument("name", help="hostname label: NAME.localhost")
+    a.add_argument("target", help="PORT for a local app, HOST:PORT for one over ssh")
+    a.add_argument("--rewrite-host", action="store_true",
+                   help="send Host: 127.0.0.1:PORT (for servers that check Host)")
+    a.add_argument("-f", "--force", action="store_true", help="replace an existing app")
+    a.set_defaults(func=cmd_add)
+
+    r = sub.add_parser("rm", help="remove an app")
+    r.add_argument("name")
+    r.set_defaults(func=cmd_rm)
+
+    sub.add_parser("ls", help="list apps and whether they answer").set_defaults(func=cmd_ls)
+    sub.add_parser("setup", help="one-time install of caddy, dnsmasq, launchd").set_defaults(func=cmd_setup)
+    sub.add_parser("daemon", help="run caddy and the tunnels").set_defaults(func=cmd_daemon)
+
+    args = p.parse_args()
+    try:
+        args.func(args)
+    except Error as e:
+        sys.exit(f"proxy: {e}")
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"proxy: {' '.join(map(str, e.cmd))} failed ({e.returncode})")
+
+
+if __name__ == "__main__":
+    main()
