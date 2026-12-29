@@ -6,6 +6,7 @@
 """Run `cargo clean` in workspaces whose target directory is large."""
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -154,6 +155,9 @@ def find_manifests(root: Path, progress: Progress) -> list[Path]:
     names = []
     for name in PRUNE:
         names += ["-o", "-name", name]
+    # ~/Library is huge and slow to walk. -mindepth keeps it searchable when it is
+    # the root, and -path takes a pattern, hence the escaping.
+    names += ["-o", "-path", glob.escape(str(Path.home().resolve() / "Library"))]
     command = ["find", str(root), "-mindepth", "1"]
     command += ["-type", "d", "(", *names[1:], ")", "-prune"]
     command += ["-o", "-type", "f", "-name", "Cargo.toml", "-print"]

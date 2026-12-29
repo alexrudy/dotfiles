@@ -77,8 +77,10 @@
 [includeIf "gitdir:/Users/"]
   path = ~/.config/git/gitconfig.macos.config
 [credential "https://github.com"]
-	helper = !~/.dotfiles/git/bin/gh auth git-credential
+	helper = 
+	helper = !/opt/homebrew/bin/gh auth git-credential
 [credential "https://gist.github.com"]
-	helper = !~/.dotfiles/git/bin/gh auth git-credential
+	helper = 
+	helper = !/opt/homebrew/bin/gh auth git-credential
 [url "\"git@github.com:\""]
 	insteadOf = \"https://github.com/\"
