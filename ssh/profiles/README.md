@@ -9,6 +9,7 @@ choices.
 
 ```sh
 ln -s ../../profiles/50-linode.config ~/.ssh/conf.d/
+ln -s ../../profiles/51-linode-pq.config ~/.ssh/conf.d/   # or 51-linode-1password
 ```
 
 The relative path works because `~/.ssh` is a link to `ssh/ssh.dir` in this
@@ -17,7 +18,10 @@ edits whenever the dotfiles update.
 
 | Profile | What it does | Needs |
 |---|---|---|
-| `50-linode.config` | Linode servers and Lish | A key on this machine (below) |
+| `50-linode.config` | Linode aliases, shared server settings and Lish | `~/.ssh/id_linode_ed25519.pub` and 1Password, for Lish |
+| `51-linode-pq.config` | Post-quantum key on disk for the servers | A key on this machine (below) |
+| `51-linode-1password.config` | 1Password's Ed25519 key for the servers | `~/.ssh/id_linode_ed25519.pub` |
+| `80-multiplex.config` | Shares one connection per host | Nothing |
 | `90-1password.config` | 1Password agent for all other hosts | 1Password's SSH agent, at `~/.1password/agent.sock` |
 
 ## Work settings and other private config
@@ -32,7 +36,9 @@ SSH reads these files in alphabetical order and uses the first value it finds
 for most settings. Specific hosts get low numbers and catch-all defaults get
 high ones.
 
-## Linode key
+## Linode post-quantum key
+
+Only needed for `51-linode-pq.config`. Link one `51-linode-*` profile, not both.
 
 Make a separate key on each machine, with the same filename, so that one
 machine can be revoked without affecting the others:
