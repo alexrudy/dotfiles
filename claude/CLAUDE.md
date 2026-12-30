@@ -6,6 +6,10 @@ by claude/bin/install-claude.sh). Edit here, not the symlink.
 
 # Personal global instructions
 
+When working on something in `dev/github.com/alexrudy` or `dev/github.com/linode-sokka`
+don't include advertisements or attributions for Claude, Anthropic or Models. Don't
+add Co-Authored-By to git commits. Don't add claude attributions to pull request bodies.
+
 ## Writing pull request bodies
 
 A PR body is a short narrative about a decision, not an inventory of the diff.
