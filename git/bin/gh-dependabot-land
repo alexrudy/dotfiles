@@ -112,7 +112,9 @@ def org_repositories(org: str, limit: int, max_age_days: int) -> list[str]:
             else:
                 skipped += 1
         if skipped:
-            print(f"Skipping {skipped} repositor(y/ies) with no push in the last {max_age_days} day(s)")
+            print(
+                f"Skipping {skipped} repositor(y/ies) with no push in the last {max_age_days} day(s)"
+            )
         repos = fresh
 
     return [repo["nameWithOwner"] for repo in repos]
@@ -308,7 +310,9 @@ class Gh:
 
     def last_rebase_request(self, pr: PullRequest) -> datetime | None:
         timestamps = [
-            _parse_timestamp(c["createdAt"]) for c in self.comments(pr) if c.get("body", "").strip() == REBASE_COMMENT
+            _parse_timestamp(c["createdAt"])
+            for c in self.comments(pr)
+            if c.get("body", "").strip() == REBASE_COMMENT
         ]
         return max(timestamps, default=None)
 
@@ -321,7 +325,9 @@ class Gh:
 
     @command("comment on pull request")
     def comment(self, pr: PullRequest, body: str) -> None:
-        self("pr", "comment", str(pr.number), "--repo", self.repo, "--body", body).check_returncode()
+        self(
+            "pr", "comment", str(pr.number), "--repo", self.repo, "--body", body
+        ).check_returncode()
 
 
 def evaluate(checks: list[dict[str, Any]]) -> tuple[bool, str]:
@@ -329,7 +335,9 @@ def evaluate(checks: list[dict[str, Any]]) -> tuple[bool, str]:
     if not checks:
         return False, "no checks reported"
 
-    failing = sorted({c["name"] for c in checks if c.get("bucket") not in PASSING_BUCKETS})
+    failing = sorted(
+        {c["name"] for c in checks if c.get("bucket") not in PASSING_BUCKETS}
+    )
     if failing:
         return False, "checks not passing: " + ", ".join(failing)
 
@@ -363,7 +371,10 @@ def land(
         if behind:
             if gh.ref_is_passing(pr.base_ref):
                 last_request = gh.last_rebase_request(pr)
-                if last_request and datetime.now(timezone.utc) - last_request < REBASE_COOLDOWN:
+                if (
+                    last_request
+                    and datetime.now(timezone.utc) - last_request < REBASE_COOLDOWN
+                ):
                     note(
                         f"skip: already requested @dependabot rebase on {last_request:%Y-%m-%d} "
                         f"(retry after {REBASE_COOLDOWN.days} days)",
@@ -411,7 +422,9 @@ def land_repo(repo: str, args: argparse.Namespace) -> tuple[int, int]:
         print("No open dependabot pull requests")
         return 0, 0
 
-    print(f"Found {len(prs)} dependabot pull request(s), merging with --{args.merge_method}")
+    print(
+        f"Found {len(prs)} dependabot pull request(s), merging with --{args.merge_method}"
+    )
     merged = 0
     for pr in prs:
         if land(
@@ -428,7 +441,9 @@ def land_repo(repo: str, args: argparse.Namespace) -> tuple[int, int]:
 
 @handler()
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Merge dependabot PRs whose checks have all passed.")
+    parser = argparse.ArgumentParser(
+        description="Merge dependabot PRs whose checks have all passed."
+    )
     parser.add_argument(
         "repo",
         metavar="OWNER/REPO",

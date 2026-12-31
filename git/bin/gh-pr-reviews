@@ -32,7 +32,9 @@ def gh(*args: str) -> str:
 
 def get(endpoint: str) -> list[dict[str, Any]]:
     # gh merges the pages of a paginated REST list into a single JSON array.
-    return json.loads(gh("api", "--method", "GET", "--paginate", f"{endpoint}?per_page=100"))
+    return json.loads(
+        gh("api", "--method", "GET", "--paginate", f"{endpoint}?per_page=100")
+    )
 
 
 def current_pr() -> int:
@@ -58,7 +60,9 @@ def comment_json(comment: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def review_json(review: dict[str, Any], comments: list[dict[str, Any]]) -> dict[str, Any]:
+def review_json(
+    review: dict[str, Any], comments: list[dict[str, Any]]
+) -> dict[str, Any]:
     return {
         "id": review["id"],
         "user": login(review),
@@ -70,7 +74,9 @@ def review_json(review: dict[str, Any], comments: list[dict[str, Any]]) -> dict[
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Print a pull request's reviews and inline review comments as JSON.")
+    parser = argparse.ArgumentParser(
+        description="Print a pull request's reviews and inline review comments as JSON."
+    )
     parser.add_argument(
         "pr",
         metavar="PR",
@@ -97,14 +103,30 @@ def main() -> int:
 
     comments_by_review: dict[int | None, list[dict[str, Any]]] = {}
     for comment in get(f"{base}/comments"):
-        comments_by_review.setdefault(comment.get("pull_request_review_id"), []).append(comment_json(comment))
+        comments_by_review.setdefault(comment.get("pull_request_review_id"), []).append(
+            comment_json(comment)
+        )
 
-    reviews = [review_json(review, comments_by_review.pop(review["id"], [])) for review in get(f"{base}/reviews")]
+    reviews = [
+        review_json(review, comments_by_review.pop(review["id"], []))
+        for review in get(f"{base}/reviews")
+    ]
 
     # Keep comments whose review was not listed, instead of dropping them.
-    unmatched = [comment for comments in comments_by_review.values() for comment in comments]
+    unmatched = [
+        comment for comments in comments_by_review.values() for comment in comments
+    ]
     if unmatched:
-        reviews.append({"id": None, "user": None, "state": None, "body": None, "submitted_at": None, "comments": unmatched})
+        reviews.append(
+            {
+                "id": None,
+                "user": None,
+                "state": None,
+                "body": None,
+                "submitted_at": None,
+                "comments": unmatched,
+            }
+        )
 
     json.dump(reviews, sys.stdout, indent=2)
     print()

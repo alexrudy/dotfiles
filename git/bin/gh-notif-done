@@ -74,7 +74,9 @@ def ansi(text: str, *styles: Style) -> str:
 
 
 def _show_gh(*args: str) -> None:
-    print(f"{ansi('>', Style.BOLD)} {ansi('gh', Style.BOLD)} {' '.join(shlex.quote(arg) for arg in args)}")
+    print(
+        f"{ansi('>', Style.BOLD)} {ansi('gh', Style.BOLD)} {' '.join(shlex.quote(arg) for arg in args)}"
+    )
 
 
 def run_gh(*args: str, verbose: bool = True) -> subprocess.CompletedProcess:
@@ -135,7 +137,9 @@ class Gh:
         ).check_returncode()
 
 
-def matching_notifications(notifications: list[Notification], repo: str | None, org: str | None) -> list[Notification]:
+def matching_notifications(
+    notifications: list[Notification], repo: str | None, org: str | None
+) -> list[Notification]:
     if repo is not None:
         return [n for n in notifications if n.matches_repo(repo)]
     if org is not None:
