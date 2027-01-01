@@ -3,13 +3,23 @@
 # requires-python = ">=3.10"
 # dependencies = ["rich>=13"]
 # ///
-"""Run `cargo clean` in workspaces whose target directory is large."""
+"""Delete large Cargo target directories which nothing is using.
+
+Target directories are found by the tag Cargo leaves in them, so those whose project is
+gone, or which were made with CARGO_TARGET_DIR, are found too.
+
+`cargo clean` deletes a target directory even during a build. This takes Cargo's own locks
+first, and skips a directory if a build holds one or if a process has a file in it open.
+It can't see processes inside containers: use --idle where those build in a bind mount.
+"""
 
 import argparse
+import fcntl
 import glob
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -31,28 +41,53 @@ from rich.progress import (
 from rich.table import Table
 
 BYTES_PER_GB = 1024**3
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
-# Directories that are never worth searching for workspaces.
-PRUNE = ("target", "node_modules", ".git", ".cargo", ".rustup")
+# Directories that are never worth searching for target directories.
+PRUNE = ("node_modules", ".git", ".cargo", ".rustup")
+TAG = "CACHEDIR.TAG"
+# A target directory is renamed to this before it is deleted.
+DOOMED = ".cargo-cleanup"
 
 console = Console()
 
 
 @dataclass
-class Workspace:
-    root: str
-    target: str
+class Target:
+    path: str
     size: int = 0
+    used: float = 0  # when something was last built in it
+
+
+class InUse(Exception):
+    pass
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Cleanup Cargo target directories")
     parser.add_argument(
-        "-C", "--cwd", type=Path, help="Directory to search", default=Path.cwd()
+        "-C",
+        "--cwd",
+        type=Path,
+        action="append",
+        help="Directory to search (default: the current one). Can be repeated",
     )
     parser.add_argument(
         "-s", "--min-size", type=float, help="Minimum size in GB", default=1
+    )
+    parser.add_argument(
+        "-i",
+        "--idle",
+        type=float,
+        help="Only clean what was last built in this many hours ago, or longer",
+        default=0,
+    )
+    parser.add_argument(
+        "-f",
+        "--until-free",
+        type=float,
+        metavar="GB",
+        help="Clean the longest unused first, and stop once this much disk is free",
     )
     parser.add_argument(
         "-n", "--dry-run", action="store_true", help="Don't actually clean, just list"
@@ -63,60 +98,62 @@ def main() -> int:
     parser.add_argument(
         "--ttl", type=float, default=10, help="Cache lifetime in minutes (default: 10)"
     )
-    parser.add_argument(
-        "-v", "--verbose", action="store_true", help="Show cargo metadata failures"
-    )
-
     # `cargo cleanup` passes the subcommand name as the first argument.
     args = sys.argv[1:]
     if args[:1] == ["cleanup"]:
         args = args[1:]
     opts = parser.parse_args(args)
 
-    root = opts.cwd.expanduser().resolve()
-    if not root.is_dir():
-        parser.error(f"not a directory: {root}")
+    roots = [p.expanduser().resolve() for p in opts.cwd or [Path.cwd()]]
+    for root in roots:
+        if not root.is_dir():
+            parser.error(f"not a directory: {root}")
+    if not shutil.which("lsof"):
+        parser.error("lsof is needed to tell which directories are in use")
 
-    cache = cache_path(root)
+    cache = cache_path(roots)
     cached = None if opts.refresh else load_cache(cache, opts.ttl * 60)
     if cached:
-        created, workspaces = cached
+        created, targets = cached
         age = (time.time() - created) / 60
         console.print(
             f"Using search from {age:.0f}m ago [dim](--refresh to search again)[/]"
         )
     else:
         created = time.time()
-        workspaces = scan(root, opts.verbose)
-        save_cache(cache, created, workspaces)
+        targets = scan(roots)
+        save_cache(cache, created, targets)
 
-    selected = sorted(
-        (
-            w
-            for w in workspaces
-            if w.size > opts.min_size * BYTES_PER_GB and Path(w.target).is_dir()
-        ),
-        key=lambda w: w.size,
-        reverse=True,
-    )
+    selected = [
+        t
+        for t in targets
+        if t.size > opts.min_size * BYTES_PER_GB
+        and Path(t.path).is_dir()
+        and idle_hours(t) >= opts.idle
+    ]
+    if opts.until_free is None:
+        selected.sort(key=lambda t: t.size, reverse=True)
+    else:
+        selected.sort(key=lambda t: t.used)
     if not selected:
-        console.print(f"No target directories over {opts.min_size:g} GB")
+        idle = f" unused for {opts.idle:g} hours" if opts.idle else ""
+        console.print(f"No target directories over {opts.min_size:g} GB{idle}")
         return 0
 
-    print_table(root, selected)
+    print_table(selected)
     if opts.dry_run:
         console.print("[yellow]Dry run:[/] nothing was cleaned")
         return 0
 
-    cleaned = clean(root, selected)
+    cleaned, failed = clean(selected, opts.idle, opts.until_free)
     # Keep the original timestamp: cleaning doesn't make the other entries fresher.
-    save_cache(cache, created, [w for w in workspaces if w.target not in cleaned])
+    save_cache(cache, created, [t for t in targets if t.path not in cleaned])
 
-    freed = sum(w.size for w in selected if w.target in cleaned)
+    freed = sum(t.size for t in selected if t.path in cleaned)
     console.print(
         f"Cleaned {len(cleaned)}/{len(selected)}, freed [bold green]{gb(freed)}[/]"
     )
-    return 0 if len(cleaned) == len(selected) else 1
+    return 1 if failed else 0
 
 
 def progress_bar() -> Progress:
@@ -141,16 +178,19 @@ def parallel(fn: Callable, items: Iterable, workers: int) -> Iterator[tuple]:
         executor.shutdown(cancel_futures=True)
 
 
-def scan(root: Path, verbose: bool) -> list[Workspace]:
+def scan(roots: list[Path]) -> list[Target]:
     with progress_bar() as progress:
-        manifests = find_manifests(root, progress)
-        workspaces = resolve_workspaces(manifests, progress, verbose)
-        measure(workspaces, progress)
-    return workspaces
+        targets = find_targets(roots, progress)
+        task = progress.add_task("Measuring targets", total=len(targets))
+        for target, size in parallel(du, targets, workers=8):
+            target.size = size
+            target.used = last_used(Path(target.path))
+            progress.advance(task)
+    return targets
 
 
-def find_manifests(root: Path, progress: Progress) -> list[Path]:
-    task = progress.add_task("Finding manifests", total=None)
+def find_targets(roots: list[Path], progress: Progress) -> list[Target]:
+    task = progress.add_task("Finding targets", total=None)
 
     names = []
     for name in PRUNE:
@@ -158,11 +198,12 @@ def find_manifests(root: Path, progress: Progress) -> list[Path]:
     # ~/Library is huge and slow to walk. -mindepth keeps it searchable when it is
     # the root, and -path takes a pattern, hence the escaping.
     names += ["-o", "-path", glob.escape(str(Path.home().resolve() / "Library"))]
-    command = ["find", str(root), "-mindepth", "1"]
+    command = ["find", *map(str, roots), "-mindepth", "1"]
     command += ["-type", "d", "(", *names[1:], ")", "-prune"]
-    command += ["-o", "-type", "f", "-name", "Cargo.toml", "-print"]
+    command += ["-o", "-type", "d", "-name", f"*{DOOMED}", "-print", "-prune"]
+    command += ["-o", "-type", "f", "-name", TAG, "-print"]
 
-    manifests = []
+    found = set()
     # find exits non-zero for any unreadable directory, so its status is ignored.
     with subprocess.Popen(
         command,
@@ -172,147 +213,193 @@ def find_manifests(root: Path, progress: Progress) -> list[Path]:
         errors="surrogateescape",
     ) as find:
         for line in find.stdout:
-            manifests.append(Path(line.removesuffix("\n")))
-            progress.update(task, description=f"Finding manifests ({len(manifests)})")
+            path = Path(line.removesuffix("\n"))
+            if path.name != TAG:
+                found.add(path)
+            elif is_target(path.parent):
+                found.add(path.parent)
+            progress.update(task, description=f"Finding targets ({len(found)})")
 
-    progress.update(task, total=len(manifests), completed=len(manifests))
-    return manifests
-
-
-def resolve_workspaces(
-    manifests: list[Path], progress: Progress, verbose: bool
-) -> list[Workspace]:
-    """Find the target directory of each workspace, one per target directory.
-
-    Manifests are resolved shallowest first: a workspace root reports all of its
-    members, so they never need their own `cargo metadata` call.
-    """
-    task = progress.add_task("Reading workspaces", total=len(manifests))
-    covered: set[Path] = set()
-    by_target: dict[str, Workspace] = {}
-
-    for depth in sorted({len(m.parts) for m in manifests}):
-        level = [m for m in manifests if len(m.parts) == depth]
-        pending = [m for m in level if m not in covered]
-        progress.advance(task, len(level) - len(pending))
-
-        for manifest, (workspace, members, error) in parallel(
-            cargo_metadata, pending, workers=os.cpu_count() or 8
-        ):
-            covered.update(members)
-            by_target.setdefault(workspace.target, workspace)
-            if error and verbose:
-                progress.console.print(
-                    f"[yellow]cargo metadata failed[/] {escape(str(manifest))}: "
-                    f"{escape(error)}"
-                )
-            progress.advance(task)
-
+    progress.update(task, total=len(found), completed=len(found))
     # A target directory nested in another is already counted by the outer one.
-    targets = {Path(t) for t in by_target}
-    return [
-        w
-        for w in by_target.values()
-        if Path(w.target).is_dir() and not targets.intersection(Path(w.target).parents)
-    ]
+    return [Target(str(p)) for p in found if not found.intersection(p.parents)]
 
 
-def cargo_metadata(manifest: Path) -> tuple[Workspace, list[Path], str | None]:
-    # Run from the crate so that its .cargo/config.toml and toolchain apply.
-    result = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--no-deps"],
-        cwd=manifest.parent,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        fallback = Workspace(str(manifest.parent), str(manifest.parent / "target"))
-        return fallback, [], last_line(result.stderr)
-
-    data = json.loads(result.stdout)
-    workspace = Workspace(data["workspace_root"], data["target_directory"])
-    members = [Path(p["manifest_path"]) for p in data["packages"]]
-    return workspace, members, None
+def is_target(path: Path) -> bool:
+    """Other tools use the same tag, and so does Cargo in its registry."""
+    try:
+        tag = (path / TAG).read_text(errors="replace")
+    except OSError:
+        return False
+    # An interrupted first build leaves the locks but not .rustc_info.json.
+    built = (path / ".rustc_info.json").is_file() or any(path.glob("*/.cargo*lock"))
+    return "created by cargo" in tag and built
 
 
-def measure(workspaces: list[Workspace], progress: Progress) -> None:
-    task = progress.add_task("Measuring targets", total=len(workspaces))
-    for workspace, size in parallel(du, workspaces, workers=8):
-        workspace.size = size
-        progress.advance(task)
+def directories(path: Path, depth: int = 3) -> Iterator[Path]:
+    """`path` and the directories in it, as deep as <triple>/<profile>/deps."""
+    yield path
+    if depth == 0:
+        return
+    try:
+        with os.scandir(path) as entries:
+            children = [e.path for e in entries if e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return
+    for child in children:
+        yield from directories(Path(child), depth - 1)
 
 
-def du(workspace: Workspace) -> int:
-    result = subprocess.run(
-        ["du", "-sk", workspace.target], capture_output=True, text=True
-    )
+def last_used(path: Path) -> float:
+    """When a build last added or replaced a file, which changes its directory."""
+    times = [0.0]
+    for directory in directories(path):
+        try:
+            times.append(directory.stat().st_mtime)
+        except OSError:
+            pass
+    return max(times)
+
+
+def idle_hours(target: Target) -> float:
+    return (time.time() - target.used) / 3600
+
+
+def du(target: Target) -> int:
+    result = subprocess.run(["du", "-sk", target.path], capture_output=True, text=True)
     # du still prints a total when some entries can't be read.
     fields = result.stdout.split()
     return int(fields[0]) * 1024 if fields else 0
 
 
-def clean(root: Path, workspaces: list[Workspace]) -> set[str]:
-    """Run `cargo clean` in each workspace, returning the targets that succeeded."""
-    cleaned = set()
+def clean(
+    targets: list[Target], idle: float, until_free: float | None
+) -> tuple[set[str], int]:
+    """Delete the targets, returning those that are gone and the number of failures."""
+    cleaned: set[str] = set()
+    failed = 0
+
+    def enough(target: Target) -> bool:
+        if until_free is None:
+            return False
+        free = shutil.disk_usage(Path(target.path).parent).free
+        return free >= until_free * BYTES_PER_GB
+
+    def delete(target: Target) -> str | Exception | None:
+        if enough(target):
+            return "enough is free"
+        try:
+            remove(Path(target.path), idle)
+        except (InUse, OSError) as error:
+            return error
+        return None
+
+    # One at a time when there is a goal, so as not to overshoot it.
+    workers = 4 if until_free is None else 1
     with progress_bar() as progress:
-        task = progress.add_task("Cleaning", total=len(workspaces))
-        for workspace, error in parallel(cargo_clean, workspaces, workers=4):
-            name = escape(display(root, workspace.root))
-            if error is None:
-                cleaned.add(workspace.target)
-                progress.console.print(
-                    f"[green]✓[/] {name} [dim]{gb(workspace.size)}[/]"
-                )
-            else:
-                progress.console.print(f"[red]✗[/] {name}: {escape(error)}")
+        task = progress.add_task("Cleaning", total=len(targets))
+        for target, problem in parallel(delete, targets, workers):
+            name = escape(target.path)
+            if problem is None:
+                cleaned.add(target.path)
+                progress.console.print(f"[green]✓[/] {name} [dim]{gb(target.size)}[/]")
+            elif isinstance(problem, InUse):
+                progress.console.print(f"[yellow]-[/] {name}: {escape(str(problem))}")
+            elif isinstance(problem, OSError):
+                failed += 1
+                progress.console.print(f"[red]✗[/] {name}: {escape(str(problem))}")
             progress.advance(task)
-    return cleaned
+    return cleaned, failed
 
 
-def cargo_clean(workspace: Workspace) -> str | None:
+def remove(path: Path, idle: float) -> None:
+    """Delete a target directory, or raise InUse.
+
+    It is renamed while Cargo's locks are held, and deleted after that. A build that
+    starts meanwhile makes a new directory instead of losing files as it runs.
+    """
+    if path.name.endswith(DOOMED):
+        shutil.rmtree(path)
+        return
+
+    locks = []
     try:
-        result = subprocess.run(
-            ["cargo", "clean"], cwd=workspace.root, capture_output=True, text=True
-        )
-    except OSError as error:
-        return str(error)
-    return None if result.returncode == 0 else last_line(result.stderr)
+        for directory in directories(path, depth=2):
+            for lock in directory.glob(".cargo*lock"):
+                file = lock.open("r+")
+                locks.append(file)
+                try:
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise InUse("in use by a build") from None
+        if (time.time() - last_used(path)) / 3600 < idle:
+            raise InUse("built in since the search")
+        if user := open_by(path):
+            raise InUse(f"in use by {user}")
+        doomed = path.with_name(f"{path.name}.{os.getpid()}{DOOMED}")
+        path.rename(doomed)
+    finally:
+        for file in locks:
+            file.close()
+    shutil.rmtree(doomed)
 
 
-def print_table(root: Path, workspaces: list[Workspace]) -> None:
-    table = Table(show_footer=True)
-    table.add_column("Workspace", footer="Total", overflow="fold")
-    table.add_column(
-        "Size", justify="right", footer=gb(sum(w.size for w in workspaces))
+def open_by(path: Path) -> str | None:
+    """A process running from, working in or reading `path`, other than this one."""
+    result = subprocess.run(
+        ["lsof", "-w", "-nP", "-Fpcn", "-p", f"^{os.getpid()}"],
+        capture_output=True,
+        text=True,
+        errors="surrogateescape",
     )
-    for workspace in workspaces:
-        table.add_row(escape(display(root, workspace.root)), gb(workspace.size))
+    if not result.stdout:
+        raise OSError("lsof listed nothing, so this may be in use")
+    pid = command = ""
+    for line in result.stdout.splitlines():
+        kind, value = line[:1], line[1:]
+        if kind == "p":
+            pid = value
+        elif kind == "c":
+            command = value
+        elif kind == "n" and (value == str(path) or value.startswith(f"{path}/")):
+            return f"{command} ({pid})"
+    return None
+
+
+def print_table(targets: list[Target]) -> None:
+    table = Table(show_footer=True)
+    table.add_column("Target directory", footer="Total", overflow="fold")
+    table.add_column("Unused for", justify="right")
+    table.add_column("Size", justify="right", footer=gb(sum(t.size for t in targets)))
+    for target in targets:
+        hours = idle_hours(target)
+        age = f"{hours:.0f}h" if hours < 48 else f"{hours / 24:.0f}d"
+        table.add_row(escape(target.path), age, gb(target.size))
     console.print(table)
 
 
-def cache_path(root: Path) -> Path:
+def cache_path(roots: list[Path]) -> Path:
     base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    # CARGO_TARGET_DIR changes the answer, so it is part of the key.
-    key = f"{root}\0{os.environ.get('CARGO_TARGET_DIR', '')}"
+    key = "\0".join(map(str, roots))
     digest = hashlib.sha256(os.fsencode(key)).hexdigest()[:16]
     return base / "cargo-cleanup" / f"{digest}.json"
 
 
-def load_cache(path: Path, ttl: float) -> tuple[float, list[Workspace]] | None:
+def load_cache(path: Path, ttl: float) -> tuple[float, list[Target]] | None:
     try:
         data = json.loads(path.read_text())
         if data["version"] != CACHE_VERSION or time.time() - data["created"] > ttl:
             return None
-        return data["created"], [Workspace(**w) for w in data["workspaces"]]
+        return data["created"], [Target(**t) for t in data["targets"]]
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
-def save_cache(path: Path, created: float, workspaces: list[Workspace]) -> None:
+def save_cache(path: Path, created: float, targets: list[Target]) -> None:
     data = {
         "version": CACHE_VERSION,
         "created": created,
-        "workspaces": [asdict(w) for w in workspaces],
+        "targets": [asdict(t) for t in targets],
     }
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -323,19 +410,8 @@ def save_cache(path: Path, created: float, workspaces: list[Workspace]) -> None:
         console.print(f"[yellow]Could not write cache:[/] {escape(str(error))}")
 
 
-def display(root: Path, path: str) -> str:
-    if Path(path).is_relative_to(root):
-        return str(Path(path).relative_to(root))
-    return path
-
-
 def gb(size: int) -> str:
     return f"{size / BYTES_PER_GB:.2f} GB"
-
-
-def last_line(text: str) -> str:
-    lines = text.strip().splitlines()
-    return lines[-1] if lines else "unknown error"
 
 
 if __name__ == "__main__":
